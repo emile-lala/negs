@@ -641,7 +641,7 @@ impl SettingsView {
         let kinds = model.lightroom_kinds();
         let (paper, label, dim, line) = (theme.paper, theme.label, theme.dim, theme.line);
         let (value_font, value_size) = theme.serif_spec(14.5, 400.0, false);
-        let app_data_wait = app.app_data_busy().then_some("Wait for the current save or export to finish before removing app data.");
+        let app_data_wait = app.app_data_busy().then_some("Wait for the current save, import or export to finish before removing app data.");
         let shown_kinds: Vec<Kind> = Kind::ALL.into_iter().filter(|k| self.lightroom_shown(&kinds, *k)).collect();
         let mut page = div().relative().flex().flex_col().flex_none().w(px(WIDTH));
         let mut in_section = false;

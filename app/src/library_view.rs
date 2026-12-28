@@ -12,7 +12,7 @@ use gpui::{
 use negs_app::imports::{self, Change, Folder, Imports};
 use negs_app::model::LibraryKey;
 use negs_app::session::{LibraryResume, Preferences, SessionStore};
-use negs_app::transfer::{self, Moves, Progress, Rename};
+use negs_app::transfer::{self, Arrived, Moves, Progress, Rename};
 use negs_library::{EditsFilter, Filter, Flag, FlagFilter, RatingFilter};
 
 use crate::NegsApp;
@@ -45,6 +45,11 @@ pub fn width(window: f64) -> f64 {
 pub struct LibraryView {
     pub resume: Option<LibraryResume>,
     pub busy: bool,
+    copying: Option<Copying>,
+    /// Copied photographs the library on screen doesn't have yet.
+    arrived: Option<Arrived>,
+    /// Show the import once its first photographs are in.
+    follow: bool,
     pub loupe: crate::loupe::Loupe,
     /// The long side Loupe reads at, for the window as it was last painted.
     pub loupe_pixels: u32,
@@ -70,13 +75,44 @@ pub struct LibraryView {
     collapsed: HashSet<PathBuf>,
 }
 
+/// An import that copies. The library stays usable, and has the photographs
+/// as they come.
+struct Copying {
+    progress: Arc<Progress>,
+    total: usize,
+    /// When the last of them is in `imports.json` (`settle`).
+    finished: mpsc::Receiver<()>,
+    /// Kept until the first photograph is in: it comes back if none is.
+    card: Option<crate::import_card::ImportCard>,
+}
+
 impl LibraryView {
+    /// Files copied so far, and how many there are.
+    pub fn importing(&self) -> Option<(usize, usize)> {
+        self.copying.as_ref().map(|c| (c.progress.completed.load(Ordering::Relaxed), c.total))
+    }
+
+    pub fn cancel_import(&self) {
+        if let Some(copying) = &self.copying {
+            copying.progress.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The list of imports is being rewritten, or photographs are added to it.
+    pub fn changing(&self) -> bool {
+        self.busy || self.copying.is_some()
+    }
+
     /// Before quitting: a move is put back, a copy stops at the photographs
     /// it has, and `imports.json` says where everything is.
     pub fn settle(&mut self) {
         if let Some((progress, finished)) = self.writing.take() {
             progress.cancel.store(true, Ordering::Relaxed);
             let _ = finished.recv();
+        }
+        self.cancel_import();
+        if let Some(copying) = self.copying.take() {
+            let _ = copying.finished.recv();
         }
     }
 
@@ -136,6 +172,7 @@ pub fn sync(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
         field.sync_external(text);
     }
     app.refresh_filter_menu();
+    take_in(app, cx);
     // Deletion, undo and RAW pairing can change the folder counts. Moving
     // the selection or changing the scope doesn't require a new tree.
     let view = &mut app.library_view;
@@ -163,9 +200,144 @@ pub fn prompt(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
 }
 
 pub fn import(app: &mut NegsApp, paths: Vec<PathBuf>, cx: &mut Context<NegsApp>) {
-    if !app.library_view.busy && app.model.ready && !app.model.cropping() {
+    if !waits(app, cx) && app.model.ready && !app.model.cropping() {
         crate::import_card::open(app, paths, cx);
     }
+}
+
+/// Whether another change to the list of imports has to wait. Says so when
+/// it's for an import, which can take minutes.
+pub fn waits(app: &mut NegsApp, cx: &mut Context<NegsApp>) -> bool {
+    if app.library_view.copying.is_some() {
+        let detail = "You can import, rename, move and remove photographs once it is done.";
+        app.tell(Alert::note("An import is still in progress.", Some(detail)), cx);
+    }
+    app.library_view.changing()
+}
+
+/// Copies the photographs chosen in the import card, which closes. The
+/// library has each one as soon as it's there.
+pub fn copy(app: &mut NegsApp, batch: Imports, cx: &mut Context<NegsApp>) {
+    if app.library_view.changing() || !app.model.ready {
+        return;
+    }
+    let (Some(config), Some(card)) = (app.model.library_config(), app.library_view.card.take()) else { return };
+    let progress = Arc::new(Progress::default());
+    let (options, apply, camera) = (card.options.clone(), card.apply.clone(), card.camera.clone());
+    let params = app.model.state.params.clone();
+    let engine = app.model.engine.clone();
+    let (done, finished) = mpsc::channel::<()>();
+    app.library_view.copying = Some(Copying { progress: progress.clone(), total: batch.photos.len(), finished, card: Some(card) });
+    app.library_view.follow = true;
+    app.model.shelf.importing = true;
+    let (sender, arrivals) = async_channel::unbounded();
+    let task = cx.background_executor().spawn(async move {
+        // Dropped last, whichever way this ends.
+        let _done = done;
+        let applying = apply.applying(config, engine.as_deref(), params)?;
+        let camera = camera.as_deref().map(|c| c as &dyn transfer::Camera);
+        transfer::import(&batch, &options, camera, applying, &Imports::path(), &progress, |arrived| {
+            let _ = sender.try_send(arrived);
+        })
+    });
+    cx.spawn(async move |this, cx| {
+        while let Ok(arrived) = arrivals.recv().await {
+            let _ = this.update(cx, |app, cx| {
+                if let Some(copying) = &mut app.library_view.copying {
+                    copying.card = None;
+                }
+                let waiting = app.library_view.arrived.get_or_insert_default();
+                waiting.photos.extend(arrived.photos);
+                (waiting.roots, waiting.last) = (arrived.roots, arrived.last);
+                take_in(app, cx);
+            });
+        }
+        let result = task.await;
+        let _ = this.update(cx, |app, cx| copied(app, result, cx));
+    })
+    .detach();
+    cx.spawn(async move |this, cx| {
+        let mut shown = None;
+        loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+            let now = this.update(cx, |app, cx| {
+                let now = app.library_view.importing();
+                if now != shown {
+                    cx.notify();
+                }
+                now
+            });
+            let Ok(Some(now)) = now else { break };
+            shown = Some(now);
+        }
+    })
+    .detach();
+    app.model.dirty |= negs_app::model::dirty::CHROME;
+    app.after_model_update(cx);
+    cx.notify();
+}
+
+/// Adds what an import has copied to the library on screen. One that is
+/// being loaded gets it right after.
+fn take_in(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
+    if app.library_view.busy {
+        return;
+    }
+    let Some(arrived) = app.library_view.arrived.take() else { return };
+    let last = Arc::new(arrived.last);
+    let mut was = std::mem::replace(&mut app.library_view.last, last.clone());
+    app.library_view.roots = arrived.roots;
+    app.library_view.saved = true;
+    let first = std::mem::take(&mut app.library_view.follow);
+    if first {
+        // The import before this one, if it's shown, stays as it was.
+        was = last.clone();
+    }
+    // Whoever has opened a photograph meanwhile stays with it.
+    let follow = first && (app.grid.covers() || app.model.source.is_none()) && !app.model.cropping();
+    if follow && app.model.library_filter().active() {
+        app.model.set_library_filter(Filter::default());
+    }
+    if !app.model.browsing_imports() {
+        if follow {
+            load_view(app, Change::Read, LibraryResume { grid: true, last_import: true, ..Default::default() }, cx);
+        }
+        return;
+    }
+    if follow {
+        app.library_view.loupe = Default::default();
+        app.model.browse_collection(last.clone());
+        app.grid.set_scroll(0.);
+    }
+    app.model.photos_arrived(&arrived.photos, &last, &was);
+    app.after_model_update(cx);
+    cx.notify();
+}
+
+fn copied(app: &mut NegsApp, result: anyhow::Result<Option<String>>, cx: &mut Context<NegsApp>) {
+    app.model.shelf.importing = false;
+    let Some(copying) = app.library_view.copying.take() else { return };
+    let cancelled = copying.progress.cancel.load(Ordering::Relaxed);
+    let count = copying.progress.completed.load(Ordering::Relaxed);
+    match result {
+        Ok(Some(warning)) if !cancelled => app.tell(Alert::note("Library", Some(&warning)), cx),
+        Ok(_) => {
+            let text = if cancelled { "Import Stopped" } else { "Photographs Imported" };
+            let files = if count == 1 { "1 file".to_owned() } else { format!("{count} files") };
+            app.model.show_note(negs_library::Note { text: text.into(), detail: Some(files), count: 1 });
+        }
+        Err(_) if cancelled => {}
+        Err(error) => {
+            if app.library_view.card.is_none() {
+                app.library_view.card = copying.card;
+                crate::import_card::cameras_changed(app, cx);
+            }
+            app.tell(Alert::error(&format!("{error:#}")), cx);
+        }
+    }
+    app.model.dirty |= negs_app::model::dirty::CHROME;
+    app.after_model_update(cx);
+    cx.notify();
 }
 
 pub fn reload(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
@@ -204,7 +376,9 @@ impl From<Change> for Work {
 
 fn load_view(app: &mut NegsApp, work: impl Into<Work>, resume: LibraryResume, cx: &mut Context<NegsApp>) {
     let work = work.into();
-    if app.library_view.busy || !app.model.ready || app.model.cropping() {
+    // An import only adds to the list: reading it meanwhile is fine.
+    let reading = matches!(work, Work::Change(Change::Read));
+    if app.library_view.busy || !reading && app.library_view.copying.is_some() || !app.model.ready || app.model.cropping() {
         return;
     }
     let Some(config) = app.model.library_config() else { return };
@@ -221,14 +395,14 @@ fn load_view(app: &mut NegsApp, work: impl Into<Work>, resume: LibraryResume, cx
     let apply = card.filter(|_| adding).map(|c| c.apply.clone()).unwrap_or_default();
     let params = app.model.state.params.clone();
     let engine = app.model.engine.clone();
-    let progress = card.map(|c| c.progress.clone()).unwrap_or_default();
+    let progress = Arc::new(Progress::default());
     let undo_title = if let Work::Move { photos, .. } = &work {
         app.library_view.moving = Some((progress.clone(), photos.len()));
         "Undo Move"
     } else {
         "Undo Rename"
     };
-    if adding && options.copy || app.library_view.moving.is_some() {
+    if app.library_view.moving.is_some() {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
@@ -245,7 +419,7 @@ fn load_view(app: &mut NegsApp, work: impl Into<Work>, resume: LibraryResume, cx
         })
         .detach();
     }
-    let writing = !matches!(work, Work::Change(Change::Read));
+    let writing = !reading;
     let (done, finished) = mpsc::channel::<()>();
     app.library_view.writing = writing.then(|| (progress.clone(), finished));
     app.model.shelf.moving_files = writing;
@@ -281,11 +455,6 @@ fn load_view(app: &mut NegsApp, work: impl Into<Work>, resume: LibraryResume, cx
             Work::Change(Change::Relink(paths)) if undoing => {
                 rename = Some(Rename::undo(paths.clone())?);
                 Change::Relink(paths)
-            }
-            Work::Change(Change::Add(batch)) if options.copy => {
-                let (copied, message) = transfer::copy(&batch, &options, &progress)?;
-                warning = message;
-                Change::Add(copied)
             }
             Work::Change(other) => other,
         };
@@ -377,13 +546,9 @@ fn load_view(app: &mut NegsApp, work: impl Into<Work>, resume: LibraryResume, cx
                         app.tell(Alert::note("Library", Some(&message)), cx);
                     }
                 }
-                Err(error) => {
-                    if let Some(card) = &mut app.library_view.card {
-                        card.progress = Arc::default();
-                    }
-                    app.tell(Alert::error(&format!("{error:#}")), cx);
-                }
+                Err(error) => app.tell(Alert::error(&format!("{error:#}")), cx),
             }
+            take_in(app, cx);
             cx.notify();
         });
     })
@@ -404,7 +569,7 @@ fn show(app: &mut NegsApp, folders: BTreeSet<PathBuf>, cx: &mut Context<NegsApp>
 
 /// What `undo_files` would undo now.
 pub fn undo_title(app: &NegsApp) -> Option<&'static str> {
-    let can = app.grid.shown && app.model.browsing_imports() && !app.library_view.busy;
+    let can = app.grid.shown && app.model.browsing_imports() && !app.library_view.changing();
     app.library_view.undo.as_ref().filter(|_| can).map(|(_, title)| *title)
 }
 
@@ -431,7 +596,7 @@ pub fn selected_paths(app: &NegsApp) -> BTreeSet<PathBuf> {
 }
 
 pub fn remove(app: &mut NegsApp, paths: BTreeSet<PathBuf>, cx: &mut Context<NegsApp>) {
-    if paths.is_empty() || app.library_view.busy {
+    if paths.is_empty() || waits(app, cx) {
         return;
     }
     let count = paths.len();
@@ -460,7 +625,7 @@ fn move_to(app: &mut NegsApp, photos: BTreeSet<PathBuf>, folder: PathBuf, cx: &m
 
 pub fn choose_and_move(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
     let photos = selected_paths(app);
-    if photos.is_empty() || app.library_view.busy || !app.model.browsing_imports() {
+    if photos.is_empty() || !app.model.browsing_imports() || waits(app, cx) {
         return;
     }
     let receiver = cx.prompt_for_paths(gpui::PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Move Here".into()) });
@@ -477,7 +642,7 @@ pub fn choose_and_move(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
 /// Dropped on a folder: a slip of the hand shouldn't move files on disk.
 pub fn ask_to_move(app: &mut NegsApp, folder: PathBuf, cx: &mut Context<NegsApp>) {
     let photos: BTreeSet<PathBuf> = selected_paths(app).into_iter().filter(|p| p.parent() != Some(&folder)).collect();
-    if photos.is_empty() || app.library_view.busy {
+    if photos.is_empty() || waits(app, cx) {
         return;
     }
     let subject = if photos.len() == 1 { "this file".to_owned() } else { format!("{} files", photos.len()) };
@@ -656,7 +821,7 @@ fn folder_list(app: &NegsApp, cx: &mut Context<NegsApp>) -> impl IntoElement {
                 "add-open-folder",
                 "Import this folder…",
                 scale::WORD_BUTTON,
-                !view.busy,
+                !view.changing(),
                 None,
                 theme,
                 cx,
@@ -669,7 +834,7 @@ fn folder_list(app: &NegsApp, cx: &mut Context<NegsApp>) -> impl IntoElement {
                 "undo-files",
                 title,
                 scale::WORD_BUTTON,
-                !view.busy,
+                !view.changing(),
                 None,
                 theme,
                 cx,
@@ -690,14 +855,14 @@ fn folder_list(app: &NegsApp, cx: &mut Context<NegsApp>) -> impl IntoElement {
                 )
                 .child(
                     row(theme, false)
-                        .child(render_word_button("locate", "Locate…", scale::WORD_BUTTON, !view.busy, None, theme, cx, move |_, _, cx| {
+                        .child(render_word_button("locate", "Locate…", scale::WORD_BUTTON, !view.changing(), None, theme, cx, move |_, _, cx| {
                             locate(first.clone(), cx)
                         }))
                         .child(render_word_button(
                             "remove-offline",
                             "Remove…",
                             scale::WORD_BUTTON,
-                            !view.busy,
+                            !view.changing(),
                             None,
                             theme,
                             cx,
@@ -716,7 +881,7 @@ fn folder_list(app: &NegsApp, cx: &mut Context<NegsApp>) -> impl IntoElement {
                             "remove-all-offline",
                             "Remove All…",
                             scale::WORD_BUTTON,
-                            !view.busy,
+                            !view.changing(),
                             None,
                             theme,
                             cx,
@@ -1067,6 +1232,32 @@ fn star(t: &GpuiTheme, i: u8, color: gpui::Hsla, active: bool) -> AnyElement {
     icon(mark, color).size_full().into_any_element()
 }
 
+/// An import under way, over the sidebar's buttons.
+fn import_progress(done: usize, total: usize, t: &GpuiTheme, cx: &mut Context<NegsApp>) -> AnyElement {
+    let share = done as f32 / total.max(1) as f32;
+    div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .px(px(GUTTER))
+        .pb(px(ROW_GAP))
+        .border_t_1()
+        .border_color(t.line)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .h(px(ROW_HEIGHT))
+                .gap(px(ROW_GAP))
+                .child(div().flex_1().min_w_0().truncate().child(format!("Importing {done} of {total}")))
+                .child(render_word_button("cancel-import", "Cancel", scale::WORD_BUTTON, true, None, t, cx, |app: &mut NegsApp, _, _| {
+                    app.library_view.cancel_import()
+                })),
+        )
+        .child(crate::batch_view::rule(share, t).w_full())
+        .into_any_element()
+}
+
 pub fn render(app: &NegsApp, window: &Window, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
     if app.model.source.is_some() && !app.grid.covers() {
         return None;
@@ -1074,7 +1265,7 @@ pub fn render(app: &NegsApp, window: &Window, cx: &mut Context<NegsApp>) -> Opti
     let t = &app.theme;
     let view = &app.library_view;
     let (font, size) = t.serif_spec(scale::TAB, 600., false);
-    let enabled = !view.busy && app.model.ready;
+    let enabled = !view.changing() && app.model.ready;
     let library = app.model.shelf.library.as_ref();
     let has_library = library.is_some() || view.saved;
     let active = library.is_some_and(|l| l.imports().is_some() && l.folders().is_empty() && !l.in_collection());
@@ -1136,7 +1327,7 @@ pub fn render(app: &NegsApp, window: &Window, cx: &mut Context<NegsApp>) -> Opti
             }))
             .child(nav)
             .when(app.model.browsing_imports() && !view.last.is_empty(), |d| {
-                d.child(row(t, library.is_some_and(|l| l.in_collection())).id("last-import").cursor_pointer()
+                d.child(row(t, library.and_then(|l| l.collection()).is_some_and(|c| Arc::ptr_eq(c, &view.last))).id("last-import").cursor_pointer()
                     .on_mouse_down(gpui::MouseButton::Right, cx.listener(|app, event: &gpui::MouseDownEvent, _, cx| {
                         cx.stop_propagation();
                         app.open_folder_menu(None, event.position, cx);
@@ -1156,6 +1347,7 @@ pub fn render(app: &NegsApp, window: &Window, cx: &mut Context<NegsApp>) -> Opti
                 window,
             )))
             .child(folder_list(app, cx))
+            .children(view.importing().map(|(done, total)| import_progress(done, total, t, cx)))
             .child(
                 div().h(px(TOOLBAR_HEIGHT)).flex_shrink_0().flex().items_center().px(px(ROW_GAP)).gap(px(ROW_GAP))
                     .border_t_1().border_color(t.line)
@@ -1186,6 +1378,26 @@ mod tests {
         view.settle();
         assert!(put_back.load(Ordering::Relaxed));
         view.settle();
+    }
+
+    #[test]
+    fn quitting_waits_for_the_import_to_be_listed() {
+        let (progress, (done, finished)) = (Arc::new(Progress::default()), mpsc::channel());
+        progress.completed.store(2, Ordering::Relaxed);
+        let mut view = LibraryView { copying: Some(Copying { progress: progress.clone(), total: 9, finished, card: None }), ..Default::default() };
+        assert!(view.changing() && !view.busy);
+        assert_eq!(view.importing(), Some((2, 9)));
+        let listed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saved = listed.clone();
+        std::thread::spawn(move || {
+            let _done = done;
+            while !progress.cancel.load(Ordering::Relaxed) {
+                std::thread::yield_now();
+            }
+            saved.store(true, Ordering::Relaxed);
+        });
+        view.settle();
+        assert!(listed.load(Ordering::Relaxed) && !view.changing());
     }
 
     #[test]

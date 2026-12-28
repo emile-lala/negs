@@ -86,9 +86,11 @@ pub struct Words {
     pub progress: Option<f64>,
     pub show: bool,
     pub cancel_export: bool,
+    pub cancel_import: bool,
 }
 
-pub fn words(model: &negs_app::model::Model) -> Option<Words> {
+pub fn words(app: &NegsApp) -> Option<Words> {
+    let model = &app.model;
     let batch = model.batch.as_ref();
     if let Some(run) = batch.filter(|b| b.running) {
         return Some(Words { text: run.progress_words(), progress: Some(run.fraction()), show: true, ..Default::default() });
@@ -104,13 +106,24 @@ pub fn words(model: &negs_app::model::Model) -> Option<Words> {
         let name = model.source.as_deref().map(negs_app::model::file_name).unwrap_or_default();
         return Some(Words { text: format!("Exporting {name}"), dim: Some(format!("· {} s", model.export_started.elapsed().as_secs())), cancel_export: true, ..Default::default() });
     }
+    if let Some((done, total)) = app.library_view.importing() {
+        let text = format!("Importing {done} of {total}");
+        return Some(Words { text, progress: Some(done as f64 / total.max(1) as f64), cancel_import: true, ..Default::default() });
+    }
     None
+}
+
+/// How far something has come.
+pub fn rule(share: f32, theme: &crate::theme_gpui::GpuiTheme) -> gpui::Div {
+    let bar = || div().h(px(3.0)).rounded(px(2.0));
+    bar().bg(theme.track).child(bar().bg(theme.accent).w(relative(share.clamp(0.0, 1.0))))
 }
 
 /// The status line's part: words, the rule, Show and Cancel.
 pub fn render_words(app: &NegsApp, words: Words, cx: &mut Context<NegsApp>) -> AnyElement {
     let theme = &app.theme;
-    let (paper, dim, accent) = (theme.paper, theme.dim, theme.accent);
+    let (paper, dim) = (theme.paper, theme.dim);
+    let importing = words.cancel_import;
     div()
         .flex()
         .items_center()
@@ -120,7 +133,7 @@ pub fn render_words(app: &NegsApp, words: Words, cx: &mut Context<NegsApp>) -> A
         .when_some(words.strong, |el, s| el.child(div().text_color(theme.label).child("·")).child(div().font_weight(gpui::FontWeight(600.0)).text_color(paper).child(s)))
         .when_some(words.dim, |el, d| el.child(div().text_color(dim).child(d)))
         .when_some(words.progress, |el, f| {
-            el.child(div().w(px(90.0)).h(px(3.0)).rounded(px(2.0)).bg(theme.track).child(div().h_full().rounded(px(2.0)).bg(accent).w(relative(f.clamp(0.0, 1.0) as f32))))
+            el.child(rule(f as f32, theme).w(px(90.0)))
         })
         .when(words.show, |el| {
             let track = theme.track;
@@ -140,9 +153,13 @@ pub fn render_words(app: &NegsApp, words: Words, cx: &mut Context<NegsApp>) -> A
                     })),
             )
         })
-        .when(words.cancel_export, |el| {
-            el.child(div().id("export-cancel-status").cursor_pointer().px(px(6.0)).rounded(px(3.0)).border_1().border_color(theme.track).text_color(theme.label).hover(move |s| s.text_color(paper)).child("Cancel").on_click(cx.listener(|this, _, _w, cx| {
-                this.model.cancel_export();
+        .when(words.cancel_export || importing, |el| {
+            el.child(div().id("export-cancel-status").cursor_pointer().px(px(6.0)).rounded(px(3.0)).border_1().border_color(theme.track).text_color(theme.label).hover(move |s| s.text_color(paper)).child("Cancel").on_click(cx.listener(move |this, _, _w, cx| {
+                if importing {
+                    this.library_view.cancel_import();
+                } else {
+                    this.model.cancel_export();
+                }
                 this.after_model_update(cx);
                 cx.notify();
             })))

@@ -10,6 +10,7 @@
 
 mod alert;
 mod bench;
+mod camera;
 mod canvas;
 mod color_display;
 mod batch_view;
@@ -1109,11 +1110,11 @@ impl NegsApp {
     /// (`applicationShouldTerminate`); a Save Preview being written holds
     /// the quit until it's done.
     pub fn quit_needs_asking(&self) -> bool {
-        self.model.exporting || self.model.batch_running() || self.model.saving
+        self.model.exporting || self.model.batch_running() || self.model.saving || self.library_view.importing().is_some()
     }
 
     pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.model.saving && !self.model.exporting {
+        if self.model.saving && !self.model.exporting && self.library_view.importing().is_none() {
             self.model.status = "Negs quits once the preview is saved.".into();
             cx.notify();
             return;
@@ -1123,8 +1124,12 @@ impl NegsApp {
             cx.quit();
             return;
         }
+        let mut stay = "Continue Exporting";
         let (message, detail) = if self.model.batch_running() {
             ("A batch export is still in progress.", "Quitting stops it. Negs offers to finish it when you open it again.")
+        } else if self.library_view.importing().is_some() && !self.model.exporting {
+            stay = "Continue Importing";
+            ("An import is still in progress.", "Quitting stops it. The photographs copied so far stay in the Library, and you can import the others later.")
         } else {
             ("An export is still in progress.", "Quitting cancels it. Any existing file at the destination is left unchanged.")
         };
@@ -1132,7 +1137,7 @@ impl NegsApp {
         if self.alerts.showing() {
             return;
         }
-        let answer = self.ask(alert::Alert::new(message, Some(detail), vec![alert::Button::cancel("Continue Exporting"), alert::Button::new("Quit")]), cx);
+        let answer = self.ask(alert::Alert::new(message, Some(detail), vec![alert::Button::cancel(stay), alert::Button::new("Quit")]), cx);
         cx.spawn(async move |this, cx| {
             if answer.recv().await.is_ok_and(|a| a.button == 1) {
                 let _ = this.update(cx, |app, cx| {
@@ -1232,7 +1237,7 @@ impl NegsApp {
 
     /// Settings › App data waits while a save, an export or a batch runs.
     pub fn app_data_busy(&self) -> bool {
-        self.model.saving || self.model.exporting || self.model.batch_running() || self.library_view.busy
+        self.model.saving || self.model.exporting || self.model.batch_running() || self.library_view.changing()
     }
 
     /// Remove All App Data and Quit… (`removeAllAppData`): asks, stops

@@ -16,8 +16,9 @@ pub(super) fn fields(card: &mut ImportCard, cx: &mut Context<NegsApp>) {
 pub(super) fn mode(card: &ImportCard, app: &NegsApp, window: &Window, cx: &mut Context<NegsApp>) -> impl IntoElement + use<> {
     let t = &app.theme;
     let mut row = div().flex().items_center().gap(px(GUTTER));
-    for (copy, label) in [(false, "Add"), (true, "Copy")] {
-        let active = card.options.copy == copy;
+    // A camera's photographs have no folder on this computer to stay in.
+    for (copy, label) in [(false, "Add"), (true, "Copy")].into_iter().filter(|(copy, _)| *copy || !card.from_camera) {
+        let active = card.copies() == copy;
         row = row.child(
             div()
                 .id(label)
@@ -93,6 +94,36 @@ fn field(card: &ImportCard, i: usize, width: f32, app: &NegsApp, window: &Window
     .into_any_element()
 }
 
+/// Every camera that is plugged in and on, under the name it gives itself.
+fn cameras(card: &ImportCard, app: &NegsApp, cx: &Context<NegsApp>) -> AnyElement {
+    let t = &app.theme;
+    let connected = camera::connected();
+    if connected.is_empty() {
+        return div().text_color(t.dim).child("None found. Plug one in with its USB cable and turn it on.").into_any_element();
+    }
+    let mut list = div().flex().flex_col().gap(px(GAP / 2.));
+    for camera in connected {
+        let chosen = card.camera_id == Some(camera.id);
+        list = list.child(
+            div()
+                .id(("camera", camera.id))
+                .flex()
+                .items_center()
+                .h(px(ROW_HEIGHT))
+                .px(px(LIST_PAD))
+                .rounded(px(TILE_RADIUS))
+                .cursor_pointer()
+                .text_color(if chosen { t.paper } else { t.label })
+                .when(chosen, |d| d.bg(t.subtle_active))
+                .when(!chosen, |d| d.hover(|s| s.bg(t.subtle_hover)))
+                .child(div().flex_1().min_w_0().truncate().child(camera.name.clone()))
+                .when(chosen && card.camera.is_some(), |d| d.child(div().text_color(t.dim).child(card.photos.len().to_string())))
+                .on_click(cx.listener(move |app, _, _, cx| choose_camera(app, &camera, cx))),
+        );
+    }
+    list.into_any_element()
+}
+
 pub(super) fn panel(app: &NegsApp, card: &ImportCard, window: &Window, cx: &mut Context<NegsApp>) -> impl IntoElement + use<> {
     let t = &app.theme;
     let opt = &card.options;
@@ -102,34 +133,46 @@ pub(super) fn panel(app: &NegsApp, card: &ImportCard, window: &Window, cx: &mut 
     let mut body = div().p(px(GUTTER * 0.7)).flex().flex_col().gap(px(GUTTER / 2.));
     if !card.rename {
         body = body
-            .child(section("Source"))
+            .child(section("Folders and Files"))
             .child(render_outlined_button("choose-folders", "Choose Folders…", true, None, t, cx, |_, _, cx| choose(true, cx)))
             .child(render_outlined_button("choose-files", "Choose Files…", true, None, t, cx, |_, _, cx| choose(false, cx)));
-        if let Some(path) = card.sources.first() {
+        if let Some(path) = card.sources.first().filter(|_| !card.from_camera) {
             let rest = card.sources.len() - 1;
             let label = if rest == 0 { negs_app::model::file_name(path) } else { format!("{} sources", rest + 1) };
             body = body.child(div().id("import-sources").truncate().tooltip(crate::tooltip::tip(path.display().to_string(), t)).child(label));
         }
-        for (id, label, value) in
-            [("import-recursive", "Include subfolders", opt.recursive), ("skip-duplicates", "Skip likely duplicates", opt.skip_duplicates)]
-        {
-            body = body.child(row().child(label).child(render_tick_box(id.into(), value, true, t, cx, move |app, on, _, cx| {
+        let tick = |id: &'static str, label: &'static str, value: bool| {
+            row().child(label).child(render_tick_box(id.into(), value, true, t, cx, move |app, on, _, cx| {
                 if let Some(card) = &mut app.library_view.card {
                     if id == "import-recursive" {
                         card.options.recursive = on;
                     } else {
                         card.options.skip_duplicates = on;
                     }
-                    scan(app, cx);
+                    // A camera still opening is read with this once it has.
+                    if !card.from_camera || card.camera.is_some() {
+                        scan(app, cx);
+                    }
+                    cx.notify();
                 }
-            })));
+            }))
+        };
+        if !card.from_camera {
+            body = body.child(tick("import-recursive", "Include subfolders", opt.recursive));
         }
+        if camera::LISTED {
+            body = body.child(section("Cameras")).child(cameras(card, app, cx));
+        }
+        body = body.child(section("Duplicates")).child(tick("skip-duplicates", "Skip likely duplicates", opt.skip_duplicates));
         if !card.photos.is_empty() {
             body = body.child(div().text_color(t.dim).child(format!("{} duplicates skipped", card.photos.len() - card.new_count)));
         }
-        if !opt.copy {
+        if !card.copies() {
             body = body.child(div().text_color(t.dim).child("Keep originals in their current folders."));
         } else {
+            if card.from_camera {
+                body = body.child(div().text_color(t.dim).child("Nothing on the camera is changed."));
+            }
             body = body
                 .child(section("Destination"))
                 .child(render_outlined_button("destination", "Choose Destination…", true, None, t, cx, |_, _, cx| destination(cx)));
@@ -145,7 +188,7 @@ pub(super) fn panel(app: &NegsApp, card: &ImportCard, window: &Window, cx: &mut 
             })));
         }
     }
-    if card.rename || opt.copy {
+    if card.rename || card.copies() {
         let width = SOURCE_WIDTH - GUTTER * 1.5;
         let case = match opt.extension {
             Extension::Original => "Original",

@@ -2,11 +2,10 @@
 mod options;
 
 use crate::widgets::text_input::InlineTextState;
-use negs_app::transfer::{self, Apply, Options, Progress};
+use negs_app::transfer::{self, Apply, Camera, Options};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, PathPromptOptions, StatefulInteractiveElement,
@@ -16,6 +15,7 @@ use negs_app::imports::Imports;
 
 use crate::NegsApp;
 use crate::alert::Alert;
+use crate::camera::{self, Catalog, Connected};
 use crate::theme_gpui::{hex_alpha, scale};
 use crate::thumbs::Thumb;
 use crate::widgets::controls::{GUTTER, ROW_HEIGHT, primary_button, render_outlined_button, render_tick_box, render_word_button, tracked_section_title};
@@ -29,10 +29,14 @@ struct Candidate {
 #[derive(Default)]
 pub struct ImportCard {
     sources: Vec<PathBuf>,
+    /// The source is a camera, whose photographs can only be copied.
+    from_camera: bool,
+    camera_id: Option<usize>,
+    /// That camera, once it is open.
+    pub camera: Option<Arc<Catalog>>,
     pub options: Options,
     pub apply: Apply,
     pub rename: bool,
-    pub progress: Arc<Progress>,
     fields: Vec<InlineTextState>,
     dates: HashMap<usize, String>,
     sequence: HashMap<PathBuf, (usize, PathBuf)>,
@@ -56,6 +60,10 @@ pub struct ImportCard {
 }
 
 impl ImportCard {
+    pub fn copies(&self) -> bool {
+        !self.rename && (self.options.copy || self.from_camera)
+    }
+
     fn replace_photos(&mut self, mut photos: Vec<Candidate>) {
         for p in self.photos.drain(..).filter(|p| !p.known) {
             if p.checked {
@@ -76,7 +84,7 @@ impl ImportCard {
     }
 
     fn update_sequence(&mut self) {
-        if !self.rename && !self.options.copy {
+        if !self.rename && !self.copies() {
             return;
         }
         let mut paths = self.additions().photos;
@@ -121,11 +129,79 @@ pub fn open(app: &mut NegsApp, paths: Vec<PathBuf>, cx: &mut Context<NegsApp>) {
     let mut card = ImportCard { sources: paths, options: app.model.prefs.import_options.clone(), ..Default::default() };
     options::fields(&mut card, cx);
     app.library_view.card = Some(card);
+    if let Some(changes) = camera::start() {
+        cx.spawn(async move |this, cx| {
+            while changes.recv().await.is_ok() {
+                if this.update(cx, cameras_changed).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
     scan(app, cx);
 }
 
+pub fn cameras_changed(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
+    let view = &mut app.library_view;
+    if let Some(card) = &mut view.card
+        && card.camera.as_ref().is_some_and(|c| c.is_gone())
+    {
+        view.scan_id += 1;
+        card.sources.clear();
+        card.scanning = false;
+        card.from_camera = false;
+        card.camera_id = None;
+        card.camera = None;
+        card.replace_photos(vec![]);
+        card.message = Some("The camera was disconnected.".into());
+    }
+    cx.notify();
+}
+
+fn choose_camera(app: &mut NegsApp, camera: &Connected, cx: &mut Context<NegsApp>) {
+    let view = &mut app.library_view;
+    let Some(card) = &mut view.card else { return };
+    if card.camera_id == Some(camera.id) && (card.scanning || card.camera.is_some()) {
+        return;
+    }
+    view.scan_id += 1;
+    let id = view.scan_id;
+    card.sources = vec![PathBuf::from(&camera.name)];
+    card.from_camera = true;
+    card.camera_id = Some(camera.id);
+    card.camera = None;
+    card.replace_photos(vec![]);
+    card.unchecked.clear();
+    card.scanning = true;
+    card.message = None;
+    let opened = camera::open(camera.id);
+    cx.spawn(async move |this, cx| {
+        let opened = opened.recv().await.unwrap_or_else(|_| Err("The camera did not answer.".into()));
+        let _ = this.update(cx, |app, cx| {
+            if id != app.library_view.scan_id {
+                return;
+            }
+            let Some(card) = &mut app.library_view.card else { return };
+            match opened {
+                Ok(camera) => {
+                    card.camera = Some(camera);
+                    scan(app, cx);
+                }
+                Err(message) => {
+                    card.scanning = false;
+                    card.message = Some(message);
+                }
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+    cx.notify();
+}
+
 pub fn rename(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
-    if app.library_view.busy || !app.model.browsing_imports() {
+    if !app.model.browsing_imports() || crate::library_view::waits(app, cx) {
         return;
     }
     let paths = crate::library_view::selected_paths(app);
@@ -150,6 +226,9 @@ fn choose(directories: bool, cx: &mut Context<NegsApp>) {
             match result {
                 Ok(Some(paths)) if !paths.is_empty() => {
                     card.sources = paths;
+                    card.from_camera = false;
+                    card.camera_id = None;
+                    card.camera = None;
                     card.photos.clear();
                     card.unchecked.clear();
                     scan(app, cx);
@@ -179,12 +258,22 @@ fn scan(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
     card.dates.clear();
     let skip_duplicates = card.options.skip_duplicates;
     card.pending = 0;
+    let camera = card.camera.clone();
     let task = cx.background_executor().spawn(async move {
         let saved = Imports::load(&Imports::path())?;
         let mut candidates = Imports::default();
-        let skipped = candidates.add(paths, recursive)?;
-        candidates.respell(&saved);
-        let probable = if skip_duplicates { transfer::probable_duplicates(&saved, &candidates.photos) } else { BTreeSet::new() };
+        let mut skipped = 0;
+        if let Some(camera) = &camera {
+            candidates.photos = camera.photos();
+        } else {
+            skipped = candidates.add(paths, recursive)?;
+            candidates.respell(&saved);
+        }
+        let probable = match &camera {
+            _ if !skip_duplicates => BTreeSet::new(),
+            Some(camera) => transfer::duplicates_by(&saved, &candidates.photos, |p| camera.signature(p)),
+            None => transfer::probable_duplicates(&saved, &candidates.photos),
+        };
         let mut photos: Vec<_> = candidates
             .photos
             .into_iter()
@@ -230,14 +319,10 @@ fn scan(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
 }
 
 fn close(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
-    if app.library_view.busy {
-        if let Some(card) = &app.library_view.card {
-            card.progress.cancel.store(true, Ordering::Relaxed);
-        }
-        return;
+    if !app.library_view.busy {
+        app.library_view.card = None;
+        cx.notify();
     }
-    app.library_view.card = None;
-    cx.notify();
 }
 
 fn confirm(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
@@ -246,15 +331,18 @@ fn confirm(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
         && !card.scanning
         && card.selected > 0
     {
-        if !card.rename && card.options.copy && card.options.destination.is_none() {
+        if card.copies() && card.options.destination.is_none() {
             return;
         }
         let additions = card.additions();
         app.model.prefs.import_options = card.options.clone();
-        if card.options.copy || card.rename {
+        if card.copies() || card.rename {
             app.model.prefs.import_options.remember_template();
         }
         app.model.prefs.save();
+        if card.copies() {
+            return crate::library_view::copy(app, additions, cx);
+        }
         crate::library_view::load(app, Some(additions), BTreeSet::new(), cx);
         cx.notify();
     }
@@ -262,7 +350,7 @@ fn confirm(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
 
 pub fn key(app: &mut NegsApp, event: &KeyDownEvent, window: &Window, cx: &mut Context<NegsApp>) -> bool {
     let Some(card) = &mut app.library_view.card else { return false };
-    if (card.rename || card.options.copy) && card.fields.iter().any(|f| f.is_focused(window)) {
+    if (card.rename || card.copies()) && card.fields.iter().any(|f| f.is_focused(window)) {
         return false;
     }
     let k = &event.keystroke;
@@ -298,6 +386,8 @@ pub fn key(app: &mut NegsApp, event: &KeyDownEvent, window: &Window, cx: &mut Co
     true
 }
 
+const PREVIEW_PIXELS: u32 = 320;
+
 // Only the visible rows request previews. Bound both the number of decodes
 // and the retained textures when scrolling a large card of RAW files.
 fn request_preview(app: &mut NegsApp, i: usize, cx: &mut Context<NegsApp>) {
@@ -315,7 +405,12 @@ fn request_preview(app: &mut NegsApp, i: usize, cx: &mut Context<NegsApp>) {
     card.pending += 1;
     card.previews.insert(i, None);
     let display = app.canvas.display_profile.transform.clone();
+    let asked = card.camera.as_ref().map(|c| (c.thumbnail(&path, PREVIEW_PIXELS), c.day(&original)));
     let task = cx.background_executor().spawn(async move {
+        if let Some((jpeg, date)) = asked {
+            let picture = jpeg.recv().await.ok().and_then(|jpeg| negs_app::thumbnail::read_jpeg(&jpeg, PREVIEW_PIXELS));
+            return (picture.and_then(|(bgra, w, h)| crate::thumbs::make_thumb(bgra, w, h, false, display.as_deref())), date);
+        }
         #[cfg(windows)]
         {
             thread_local! { static COM: () = negs_app::thumbnail::com_thread(); }
@@ -326,7 +421,7 @@ fn request_preview(app: &mut NegsApp, i: usize, cx: &mut Context<NegsApp>) {
             return (None, String::new());
         }
         let date = transfer::info(&original).0;
-        let thumb = negs_app::thumbnail::read(&path, 320).and_then(|(bgra, w, h)| crate::thumbs::make_thumb(bgra, w, h, false, display.as_deref()));
+        let thumb = negs_app::thumbnail::read(&path, PREVIEW_PIXELS).and_then(|(bgra, w, h)| crate::thumbs::make_thumb(bgra, w, h, false, display.as_deref()));
         (thumb, date)
     });
     cx.spawn(async move |this, cx| {
@@ -438,7 +533,7 @@ pub fn render(app: &NegsApp, window: &Window, cx: &mut Context<NegsApp>) -> Opti
     let (italic, small) = t.serif_spec(scale::WORD_BUTTON, 400., true);
     let selected = card.selected;
     let count = if card.show_all { card.photos.len() } else { card.new_count };
-    let go = !app.library_view.busy && !card.scanning && selected > 0 && (card.rename || !card.options.copy || card.options.destination.is_some());
+    let go = !app.library_view.busy && !card.scanning && selected > 0 && (!card.copies() || card.options.destination.is_some());
     let left = options::panel(app, card, window, cx);
     let mut toolbar = div()
         .flex()
@@ -500,7 +595,7 @@ pub fn render(app: &NegsApp, window: &Window, cx: &mut Context<NegsApp>) -> Opti
         let message = if card.scanning {
             "Looking for photographs…"
         } else if card.sources.is_empty() {
-            "Choose a folder or files to preview."
+            if camera::LISTED { "Choose a folder, files or a camera to preview." } else { "Choose a folder or files to preview." }
         } else if card.photos.is_empty() {
             "No photographs found."
         } else {
@@ -549,12 +644,12 @@ pub fn render(app: &NegsApp, window: &Window, cx: &mut Context<NegsApp>) -> Opti
         .into_any_element()
     };
     let right = div().flex_1().min_w_0().flex().flex_col().bg(t.canvas).child(toolbar).child(body);
-    let summary = if app.library_view.busy && card.options.copy && !card.rename {
-        format!("Copied {} of {selected} files", card.progress.completed.load(Ordering::Relaxed))
-    } else if card.rename {
+    let summary = if card.rename {
         format!("{selected} files · Originals will be renamed on disk.")
     } else if card.scanning {
         "Scanning…".to_string()
+    } else if selected > 0 && card.copies() && card.options.destination.is_none() {
+        format!("{selected} of {} new files selected · Choose a destination", card.new_count)
     } else {
         format!("{selected} of {} new files selected", card.new_count)
     };
@@ -646,6 +741,15 @@ mod tests {
         assert!(card.show_all);
         assert_eq!(card.additions().photos, [PathBuf::from("1.jpg"), PathBuf::from("2.jpg")].into());
         assert!(!card.photos[3].checked);
+    }
+
+    #[test]
+    fn a_camera_is_copied_from_without_changing_the_saved_choice() {
+        let card = ImportCard { from_camera: true, ..Default::default() };
+        assert!(card.copies());
+        assert!(!card.options.copy);
+        assert!(!ImportCard::default().copies());
+        assert!(!ImportCard { rename: true, options: Options { copy: true, ..Default::default() }, ..Default::default() }.copies());
     }
 
     #[test]

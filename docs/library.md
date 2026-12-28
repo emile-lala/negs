@@ -4,7 +4,8 @@
 
 Choose **Import…** in the Library sidebar, then **Choose Folders…** or
 **Choose Files…**. Drop folders or several files to review them here. On
-the empty screen, dropping one photograph opens it in the editor.
+the empty screen, dropping one photograph opens it in the editor. A camera
+that isn't a drive has [its own list](#import-from-a-camera).
 
 - **Include subfolders** searches the whole folder tree.
 - **New** shows available files. **All** also shows duplicates, dimmed.
@@ -30,6 +31,40 @@ For example, `{text}-{seq}` with *Day*, a start of 7 and three digits gives
 to change its case. Characters and names that Windows refuses, such as `:`
 or `NUL`, are refused on every system. **Next** cycles through saved
 templates. The next import remembers the settings.
+
+### While photographs are copied
+
+The import window closes and the copy goes on in the background, from a card,
+a folder or a camera. The photographs appear in **Last Import** a few at a
+time, about every two seconds, and can be looked at, rated and edited at once.
+If you have opened a photograph when the first ones arrive, it stays open.
+
+- The foot of the sidebar shows how many files are done, with **Cancel**. In
+  the editor the status line does.
+- Another import, and renaming, moving or removing photographs, wait until
+  the copy is done.
+- Quitting asks first. The photographs copied so far stay in the Library.
+- If nothing could be copied, the import window comes back as it was.
+
+## Import from a camera
+
+Many cameras don't appear as a drive when they are plugged in. On macOS they
+are listed under **Cameras** in the import window, each under its own name.
+Any camera that Image Capture sees works, whatever its make. Choose one to
+see its photographs. A phone or tablet has to be unlocked first.
+
+- They are always copied: choose a destination. Naming, dates and the rest
+  work as they do for a card.
+- Each photograph is copied to a hidden folder in the destination, checked
+  against the size the camera gives, then moved into place.
+- Nothing on the camera is changed or deleted.
+- **Cancel**, unplugging the camera or quitting keeps the photographs that
+  are complete. The one being copied is dropped.
+- Photographs already imported are recognised when the camera comes back,
+  also after Negs renamed them.
+
+On Windows and Linux cameras aren't listed yet. Use a card reader, or the
+folder that most Linux desktops show for a camera.
 
 ## Remove, locate and rename
 

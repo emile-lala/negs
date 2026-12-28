@@ -300,6 +300,7 @@ pub fn context_entries(app: &NegsApp, targets: &[Item], in_grid: bool, offer: &n
     out.push(entry(if count > 1 { format!("Reset Edits of {count} Photographs") } else { "Reset Edits".into() }, None, can, false, Command::ResetEdits));
     out.push(rule());
     if model.browsing_imports() && model.shelf.in_grid {
+        let can = can && !model.shelf.importing;
         out.push(entry("Move to Folder…", None, can && count > 0, false, Command::MoveToFolder));
         out.push(entry("Rename Photographs…", hint("F2"), can && count > 0, false, Command::RenamePhotos));
         out.push(entry("Remove from Library…", hint("Shift+Del"), can && count > 0, false, Command::Remove));
@@ -475,7 +476,7 @@ impl NegsApp {
     /// on the clicked row without changing the current browsing scope.
     pub fn open_folder_menu(&mut self, folder: Option<&PathBuf>, at: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(lib) = &self.model.shelf.library else { return };
-        let enabled = !self.library_view.busy;
+        let enabled = !self.library_view.changing();
         let mut entries = Vec::new();
         if let Some(path) = folder {
             let paths = if lib.folders().contains(path) {

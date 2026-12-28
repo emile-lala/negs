@@ -34,7 +34,7 @@ pub fn render_status_bar(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<Any
     let ui_semi = theme.ui_font(FontWeight::SEMIBOLD);
 
     let comparing = app.model.comparison().cloned();
-    let export_words = crate::batch_view::words(&app.model);
+    let export_words = crate::batch_view::words(app);
     let exporting_or_batch = app.model.exporting
         || app.model.batch.as_ref().is_some_and(|b| b.running);
 

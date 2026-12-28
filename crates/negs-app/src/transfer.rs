@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
 use negs_library::{folder, sidecar::sidecar_path};
@@ -72,21 +72,31 @@ pub fn info(path: &Path) -> (String, String) {
     let camera = metadata.as_ref().and_then(|m| PhotoFacts::camera(m.make.as_deref(), m.model.as_deref())).unwrap_or_default();
     let fallback = || {
         let modified = path.metadata().ok()?.modified().ok()?;
-        let days = modified.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs() / 86400;
-        Some(civil_from_days(days as i64))
+        Some(day_of(modified.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs() as i64))
     };
-    let date = day.or_else(fallback).map(|(y, m, d)| format!("{y:04}-{m:02}-{d:02}")).unwrap_or_default();
+    let date = day.map(|(y, m, d)| format!("{y:04}-{m:02}-{d:02}")).or_else(fallback).unwrap_or_default();
     (date, camera)
+}
+
+/// The day, as `{date}` writes it, `seconds` after 1970 began.
+pub fn day_of(seconds: i64) -> String {
+    let (y, m, d) = civil_from_days(seconds.div_euclid(86400));
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// Do not guess when a timestamp or size cannot be read. A photograph that
 /// Negs renamed is compared as it was on its card.
 pub fn probable_duplicates(saved: &Imports, paths: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
+    duplicates_by(saved, paths, Signature::of)
+}
+
+/// `probable_duplicates`, for paths whose signature `of` knows.
+pub fn duplicates_by(saved: &Imports, paths: &BTreeSet<PathBuf>, of: impl Fn(&Path) -> Option<Signature>) -> BTreeSet<PathBuf> {
     let names: HashSet<_> = paths.iter().filter_map(|p| p.file_name()).collect();
     let mut seen: HashSet<_> =
         saved.photos.iter().filter(|p| p.file_name().is_some_and(|n| names.contains(n))).filter_map(|p| Signature::of(p)).collect();
     seen.extend(saved.origins.iter().filter(|(p, _)| saved.photos.contains(*p)).map(|(_, origin)| origin.clone()));
-    paths.iter().filter(|p| !saved.photos.contains(*p) && Signature::of(p).is_some_and(|s| !seen.insert(s))).cloned().collect()
+    paths.iter().filter(|p| !saved.photos.contains(*p) && of(p).is_some_and(|s| !seen.insert(s))).cloned().collect()
 }
 
 pub type Moves = BTreeMap<PathBuf, PathBuf>;
@@ -242,37 +252,174 @@ fn copy_group(moves: &Moves) -> Result<()> {
     result
 }
 
-pub fn copy(batch: &Imports, options: &Options, progress: &Progress) -> Result<(Imports, Option<String>)> {
-    let mut copied = Imports::default();
-    copied.roots.insert(options.destination.clone().context("Choose a destination.")?);
+/// Photographs on a camera that isn't a drive. Their paths are only names:
+/// they become files once `fetch` has copied them.
+pub trait Camera: Send + Sync {
+    fn signature(&self, photo: &Path) -> Option<Signature>;
+
+    /// Copies `photo` to `to`, which doesn't exist, with its own modification
+    /// time. Gives up soon after `cancel` is set or the camera is gone.
+    fn fetch(&self, photo: &Path, to: &Path, cancel: &AtomicBool) -> Result<()>;
+}
+
+/// A group on its way from a camera, in a hidden folder at the destination.
+/// Whatever isn't moved out of it goes with it.
+struct Fetched {
+    dir: PathBuf,
+    files: Vec<PathBuf>,
+}
+
+impl Fetched {
+    fn new(camera: &dyn Camera, group: &[PathBuf], destination: &Path, cancel: &AtomicBool) -> Result<Self> {
+        let dir = destination.join(format!(".negs-import-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let mut fetched = Self { dir, files: Vec::new() };
+        for photo in group {
+            let to = fetched.dir.join(photo.file_name().context("No file name.")?);
+            fetched.files.push(to.clone());
+            camera.fetch(photo, &to, cancel)?;
+            let size = camera.signature(photo).context("The camera doesn't say how big it is.")?.size();
+            ensure!(to.metadata()?.len() == size, "Incomplete copy of {}", photo.display());
+        }
+        Ok(fetched)
+    }
+
+    fn place(moves: &Moves) -> Result<()> {
+        let mut placed = Vec::new();
+        for (from, to) in moves {
+            let result = match platform::rename_exclusive(from, to) {
+                Err(e) if needs_copy(&e) => copy_group(&[(from.clone(), to.clone())].into()),
+                other => other.map_err(Into::into),
+            };
+            if let Err(error) = result {
+                for path in placed {
+                    let _ = fs::remove_file(path);
+                }
+                return Err(error);
+            }
+            placed.push(to);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Fetched {
+    fn drop(&mut self) {
+        for file in &self.files {
+            let _ = fs::remove_file(file);
+        }
+        // Not `remove_dir_all`: only what was fetched is ours to remove.
+        let _ = fs::remove_dir(&self.dir);
+    }
+}
+
+/// Copies `batch`, giving each photograph to `each` with its RAW or JPEG as
+/// soon as both are in place. Says why it stopped, if it had to.
+fn copy(
+    batch: &Imports,
+    options: &Options,
+    camera: Option<&dyn Camera>,
+    progress: &Progress,
+    mut each: impl FnMut(Imports) -> Result<()>,
+) -> Result<Option<String>> {
+    let destination = options.destination.clone().context("Choose a destination.")?;
+    let mut count = 0;
     let mut warning = None;
     for (index, group) in groups(&batch.photos).into_iter().enumerate() {
+        let stopped = |count: usize| Some(format!("Copy stopped. {count} files imported."));
         if progress.cancel.load(Ordering::Relaxed) {
-            warning = Some(format!("Copy stopped. {} files imported.", copied.photos.len()));
+            warning = stopped(count);
             break;
         }
-        let result = options.plan(&group, index, false).and_then(|moves| {
-            copy_group(&moves)?;
-            for (from, to) in &moves {
-                if from.file_name() != to.file_name()
-                    && let Some(origin) = Signature::of(from)
-                {
-                    copied.origins.insert(to.clone(), origin);
-                }
-            }
-            copied.photos.extend(moves.into_values());
-            Ok(())
-        });
+        let result = (|| {
+            let fetched = camera.map(|camera| Fetched::new(camera, &group, &destination, &progress.cancel)).transpose()?;
+            let moves = options.plan(fetched.as_ref().map_or(&group, |f| &f.files), index, false)?;
+            // Before the files move: these are read from them.
+            let origins = moves
+                .iter()
+                .filter(|(from, to)| from.file_name() != to.file_name())
+                .filter_map(|(from, to)| Some((to.clone(), Signature::of(from)?)))
+                .collect();
+            if fetched.is_some() { Fetched::place(&moves)? } else { copy_group(&moves)? }
+            count += moves.len();
+            each(Imports { roots: [destination.clone()].into(), photos: moves.into_values().collect(), origins, ..Default::default() })
+        })();
+        progress.completed.store(count, Ordering::Relaxed);
         if let Err(error) = result {
-            warning = Some(format!("Copy stopped at {}. {error:#}", group[0].display()));
+            // A camera stops in the middle of a photograph, which isn't kept.
+            warning = if progress.cancel.load(Ordering::Relaxed) {
+                stopped(count)
+            } else {
+                Some(format!("Copy stopped at {}. {error:#}", group[0].display()))
+            };
             break;
         }
-        progress.completed.store(copied.photos.len(), Ordering::Relaxed);
     }
-    if copied.photos.is_empty() {
+    if count == 0 {
         bail!("{}", warning.unwrap_or_else(|| "No files copied.".into()));
     }
-    Ok((copied, warning))
+    Ok(warning)
+}
+
+/// Photographs an import has added to the saved list, for the library on
+/// screen, with what the list says now.
+#[derive(Default)]
+pub struct Arrived {
+    pub photos: BTreeSet<PathBuf>,
+    pub roots: BTreeSet<PathBuf>,
+    pub last: BTreeSet<PathBuf>,
+}
+
+/// The least time between two additions to the list. Each one saves it and
+/// has the library listed again.
+const ARRIVAL: Duration = Duration::from_secs(2);
+
+/// Copies `batch` and adds it to the list in `file` as it goes: the first
+/// photograph at once, then what came in the meantime. Whichever way it ends,
+/// what was copied is in the list.
+pub fn import(
+    batch: &Imports,
+    options: &Options,
+    camera: Option<&dyn Camera>,
+    mut applying: Option<Applying>,
+    file: &Path,
+    progress: &Progress,
+    mut arrived: impl FnMut(Arrived),
+) -> Result<Option<String>> {
+    let mut waiting = Imports::default();
+    let mut added: Option<Instant> = None;
+    let mut problem = None;
+    let mut add = |waiting: &mut Imports, first: bool| {
+        // Before anyone lists them, so they show up with their rating.
+        if let Some(applying) = &mut applying
+            && let Err(error) = applying.write(&waiting.photos)
+        {
+            problem.get_or_insert_with(|| format!("Photographs imported. Some settings could not be applied. {error:#}"));
+        }
+        arrived(Imports::update(file, |imports| {
+            if first {
+                imports.last.clear();
+            }
+            let photos = imports.append(waiting.clone());
+            Ok(Arrived { photos, roots: imports.roots.clone(), last: imports.last.clone() })
+        })?);
+        *waiting = Imports::default();
+        anyhow::Ok(())
+    };
+    let result = copy(batch, options, camera, progress, |group| {
+        waiting.photos.extend(group.photos);
+        waiting.roots.extend(group.roots);
+        waiting.origins.extend(group.origins);
+        if added.is_none_or(|t| t.elapsed() >= ARRIVAL) {
+            add(&mut waiting, added.is_none())?;
+            added = Some(Instant::now());
+        }
+        Ok(())
+    });
+    if !waiting.photos.is_empty() {
+        add(&mut waiting, added.is_none())?;
+    }
+    Ok(result?.or(problem))
 }
 
 /// A hard link keeps the old path readable until the catalogue is saved.
@@ -472,6 +619,22 @@ impl Apply {
         Ok(Some(edit))
     }
 
+    /// Everything `write` needs for photographs that come a few at a time.
+    /// None when there's nothing to write.
+    pub fn applying(
+        self,
+        config: negs_library::Config,
+        engine: Option<&crate::engine::EngineClient>,
+        params: serde_json::Value,
+    ) -> Result<Option<Applying>> {
+        if self.rating.is_none() && self.flag.is_none() && self.preset.is_none() {
+            return Ok(None);
+        }
+        let preset = self.prepare(engine, params)?;
+        let library = negs_library::Library::from_photos(BTreeSet::new(), config).map_err(anyhow::Error::msg)?;
+        Ok(Some(Applying { apply: self, preset, library }))
+    }
+
     pub fn write(&self, library: &mut negs_library::Library, paths: &BTreeSet<PathBuf>, preset: Option<negs_library::EditState>) -> Result<()> {
         use negs_library::{EditGroup, Item};
         if self.rating.is_none() && self.flag.is_none() && preset.is_none() {
@@ -499,9 +662,34 @@ impl Apply {
     }
 }
 
+/// `Apply` for an import under way. Its library has the new photographs only.
+pub struct Applying {
+    apply: Apply,
+    preset: Option<negs_library::EditState>,
+    library: negs_library::Library,
+}
+
+impl Applying {
+    fn write(&mut self, photos: &BTreeSet<PathBuf>) -> Result<()> {
+        self.library.add_imports(photos, None);
+        self.library.refresh(false);
+        self.apply.write(&mut self.library, photos, self.preset.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Everything `copy` gives, together.
+    fn gather(batch: &Imports, options: &Options, camera: Option<&dyn Camera>, progress: &Progress) -> Result<(Imports, Option<String>)> {
+        let mut all = Imports::default();
+        let warning = copy(batch, options, camera, progress, |group| {
+            all.append(group);
+            Ok(())
+        })?;
+        Ok((all, warning))
+    }
 
     #[test]
     fn saved_templates_reuse_a_name_once() {
@@ -532,7 +720,7 @@ mod tests {
         assert!(invalid.filename(&first, "", 0, 0, &first).is_err());
         let files = Imports { photos: [first.clone(), gone].into(), ..Default::default() };
         let progress = Progress::default();
-        let (complete, warning) = copy(&files, &options, &progress).unwrap();
+        let (complete, warning) = gather(&files, &options, None, &progress).unwrap();
         assert!(warning.is_some());
         let date = info(&first).0;
         let target = dir.join("new").join(&date[..4]).join(&date).join(format!("{date}-A-0001.JPG"));
@@ -578,7 +766,7 @@ mod tests {
         }
         let options = Options { destination: Some(dir.join("new")), template: "{text}-{seq}".into(), ..Default::default() };
         let two = Imports { photos: [card.join("1.jpg"), card.join("2.jpg")].into(), ..Default::default() };
-        let (copied, _) = copy(&two, &options, &Progress::default()).unwrap();
+        let (copied, _) = gather(&two, &options, None, &Progress::default()).unwrap();
         let mut library = Imports::default();
         library.change(Change::Add(copied)).unwrap();
         let all: BTreeSet<_> = ["1.jpg", "2.jpg", "3.jpg"].map(|n| card.join(n)).into();
@@ -765,7 +953,7 @@ mod tests {
             extension: Extension::Lower,
             ..Default::default()
         };
-        let (copied, msg) = copy(&batch, &options, &Progress::default()).unwrap();
+        let (copied, msg) = gather(&batch, &options, None, &Progress::default()).unwrap();
         assert!(msg.is_none());
         assert!(copied.photos.contains(&dst.join("Day-007-1.jpg")));
         assert_eq!(fs::read(sidecar_path(&dst.join("Day-007-1.dng"))).unwrap(), b"edits");
@@ -780,8 +968,119 @@ mod tests {
         assert!(raw.exists() && !dir.join("Day-007.dng").exists());
         let stopped = Progress::default();
         stopped.cancel.store(true, Ordering::Relaxed);
-        assert!(copy(&batch, &options, &stopped).is_err());
+        assert!(gather(&batch, &options, None, &stopped).is_err());
         assert!(options.filename(&raw, "2024-01-01", 0, 0, &raw).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    struct FakeCamera {
+        files: BTreeMap<PathBuf, &'static [u8]>,
+        short: bool,
+        taken: SystemTime,
+    }
+
+    impl Camera for FakeCamera {
+        fn signature(&self, photo: &Path) -> Option<Signature> {
+            Signature::new(photo, self.files.get(photo)?.len() as u64, self.taken)
+        }
+
+        fn fetch(&self, photo: &Path, to: &Path, cancel: &AtomicBool) -> Result<()> {
+            ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+            let bytes = self.files.get(photo).context("The camera was disconnected.")?;
+            let mut file = File::create_new(to)?;
+            std::io::Write::write_all(&mut file, if self.short { &bytes[1..] } else { bytes })?;
+            Ok(file.set_modified(self.taken)?)
+        }
+    }
+
+    #[test]
+    fn a_camera_copies_pairs_and_leaves_nothing_behind() {
+        let dir = std::env::temp_dir().join(format!("transfer-camera-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let names = ["GR/DCIM/1.DNG", "GR/DCIM/1.JPG", "GR/DCIM/2.JPG", "GR/DCIM/3.JPG"].map(PathBuf::from);
+        let taken = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_790_000_000);
+        let mut camera =
+            FakeCamera { files: names[..3].iter().cloned().zip([&b"raw"[..], b"jpeg", b"second"]).collect(), short: false, taken };
+        let batch = Imports { photos: names.clone().into(), ..Default::default() };
+        let options = Options { destination: Some(dir.clone()), template: "Day-{seq}".into(), ..Default::default() };
+        let left = || {
+            let mut left: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            left.sort();
+            left
+        };
+
+        // The fourth is gone from the camera: what came before it stays.
+        let (copied, warning) = gather(&batch, &options, Some(&camera), &Progress::default()).unwrap();
+        assert!(warning.unwrap().contains("disconnected"));
+        assert_eq!(left(), ["Day-0001.DNG", "Day-0001.JPG", "Day-0002.JPG"]);
+        assert_eq!(fs::read(dir.join("Day-0001.DNG")).unwrap(), b"raw");
+        assert_eq!(dir.join("Day-0002.JPG").metadata().unwrap().modified().unwrap(), taken);
+
+        // Plugged in again, the renamed ones are recognised.
+        let known = duplicates_by(&copied, &batch.photos, |p| camera.signature(p));
+        assert_eq!(known, names[..3].iter().cloned().collect());
+
+        // A short photograph and a cancelled one aren't kept.
+        let one = Imports { photos: [names[2].clone()].into(), ..Default::default() };
+        let stopped = Progress::default();
+        stopped.cancel.store(true, Ordering::Relaxed);
+        assert!(gather(&one, &options, Some(&camera), &stopped).is_err());
+        camera.short = true;
+        assert!(gather(&one, &options, Some(&camera), &Progress::default()).is_err_and(|e| e.to_string().contains("Incomplete")));
+        assert_eq!(left().len(), 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_import_is_in_the_list_as_it_goes() {
+        let dir = std::env::temp_dir().join(format!("transfer-arrival-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (card, new, file) = (dir.join("card"), dir.join("new"), dir.join("imports.json"));
+        fs::create_dir_all(&card).unwrap();
+        let old = dir.join("old.jpg");
+        Imports { photos: [old.clone()].into(), last: [old.clone()].into(), ..Default::default() }.save(&file).unwrap();
+        for name in ["1.dng", "1.jpg", "2.jpg", "3.jpg"] {
+            fs::write(card.join(name), name).unwrap();
+        }
+        let batch = Imports { photos: ["1.dng", "1.jpg", "2.jpg", "3.jpg"].map(|n| card.join(n)).into(), ..Default::default() };
+        let options = Options { destination: Some(new.clone()), ..Default::default() };
+        let progress = Progress::default();
+        let mut times = Vec::new();
+        let warning = import(&batch, &options, None, None, &file, &progress, |arrived| {
+            // Saved before it's told, and the bin can change the list meanwhile.
+            let saved = Imports::load(&file).unwrap();
+            assert!(arrived.photos.is_subset(&saved.photos) && saved.last == arrived.last);
+            assert_eq!(arrived.roots, [new.clone()].into());
+            if times.is_empty() {
+                Imports::update(&file, |imports| Ok(imports.photos.remove(&old))).unwrap();
+            }
+            times.push(arrived.photos.len());
+        })
+        .unwrap();
+        assert!(warning.is_none());
+        // The first pair at once, the others together.
+        assert_eq!(times, [2, 2]);
+        let saved = Imports::load(&file).unwrap();
+        assert_eq!(saved.photos, ["1.dng", "1.jpg", "2.jpg", "3.jpg"].map(|n| new.join(n)).into());
+        assert_eq!(saved.last, saved.photos);
+
+        // Cancelled after the first: it stays, and is the last import.
+        let progress = Progress::default();
+        let options = Options { template: "again-{seq}".into(), ..options };
+        let warning = import(&batch, &options, None, None, &file, &progress, |_| progress.cancel.store(true, Ordering::Relaxed)).unwrap();
+        assert!(warning.unwrap().starts_with("Copy stopped. 2 files"));
+        let saved = Imports::load(&file).unwrap();
+        assert_eq!((saved.photos.len(), saved.last.len()), (6, 2));
+
+        // Nothing copied leaves the list as it is.
+        assert!(import(&batch, &options, None, None, &file, &progress, |_| panic!()).is_err());
+        assert!(Imports::load(&file).unwrap() == saved);
+
+        // The list can't be saved: it stops there, and says so.
+        let lost = dir.join("gone/imports.json");
+        fs::write(dir.join("gone"), "").unwrap();
+        assert!(import(&batch, &options, None, None, &lost, &Progress::default(), |_| panic!()).is_err());
+        assert!(!new.join("again-0002-1.jpg").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }

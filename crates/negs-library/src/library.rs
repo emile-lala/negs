@@ -422,6 +422,20 @@ impl Library {
         self.arrange();
     }
 
+    /// Photographs that joined the import, and what the collection it shows
+    /// is now, if one. The next listing has them.
+    pub fn add_imports(&mut self, photos: &BTreeSet<PathBuf>, collection: Option<Arc<BTreeSet<PathBuf>>>) {
+        let Source::Imports(paths) = &mut self.source else { return };
+        Arc::make_mut(paths).extend(photos.iter().cloned());
+        if self.collection.is_some() && collection.is_some() {
+            self.collection = collection;
+        }
+    }
+
+    pub fn collection(&self) -> Option<&Arc<BTreeSet<PathBuf>>> {
+        self.collection.as_ref()
+    }
+
     pub fn in_collection(&self) -> bool {
         self.collection.is_some()
     }

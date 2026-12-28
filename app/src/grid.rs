@@ -1595,7 +1595,7 @@ pub fn carry_to(app: &mut NegsApp, event: &MouseMoveEvent, over: Option<&std::pa
     if event.pressed_button != Some(MouseButton::Left) {
         app.grid.carry = None;
     }
-    let droppable = app.model.browsing_imports() && !app.library_view.busy;
+    let droppable = app.model.browsing_imports() && !app.library_view.changing();
     let Some(carry) = &mut app.grid.carry else { return };
     carry.at = event.position;
     carry.moved |= droppable && (event.position - carry.from).magnitude() >= DRAG_START;

@@ -2,6 +2,7 @@
 //! from the session (last open photo) and from the originals' .negs files.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::{fs, io};
 
 use anyhow::{Context, Result, bail};
@@ -33,8 +34,17 @@ pub struct Signature {
 impl Signature {
     pub fn of(path: &Path) -> Option<Self> {
         let meta = path.metadata().ok()?;
-        let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-        Some(Self { name: path.file_name()?.to_string_lossy().into_owned(), size: meta.len(), modified_ms: modified.as_millis() as u64 })
+        Self::new(path, meta.len(), meta.modified().ok()?)
+    }
+
+    /// For a photograph that isn't a file yet: a camera says these itself.
+    pub fn new(path: &Path, size: u64, modified: std::time::SystemTime) -> Option<Self> {
+        let modified = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some(Self { name: path.file_name()?.to_string_lossy().into_owned(), size, modified_ms: modified.as_millis() as u64 })
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
     }
 }
 
@@ -55,12 +65,9 @@ impl Imports {
         let mut note = None;
         match change {
             Change::Read => return Ok(None),
-            Change::Add(mut batch) => {
-                batch.respell(self);
-                self.origins.extend(batch.origins);
-                self.last = batch.photos.difference(&self.photos).cloned().collect();
-                self.photos.extend(batch.photos);
-                self.roots.extend(batch.roots);
+            Change::Add(batch) => {
+                self.last.clear();
+                self.append(batch);
             }
             Change::Remove(paths) => {
                 self.photos.retain(|p| !paths.contains(p));
@@ -91,6 +98,27 @@ impl Imports {
         self.origins.retain(|p, _| self.photos.contains(p));
         self.roots.retain(|root| self.photos.range(root.clone()..).next().is_some_and(|p| p.starts_with(root)));
         Ok(note)
+    }
+
+    /// More of the last import. Gives its photographs as they are spelled here.
+    pub fn append(&mut self, mut batch: Imports) -> BTreeSet<PathBuf> {
+        batch.respell(self);
+        self.origins.extend(batch.origins);
+        self.last.extend(batch.photos.difference(&self.photos).cloned());
+        self.photos.extend(batch.photos.iter().cloned());
+        self.roots.extend(batch.roots);
+        batch.photos
+    }
+
+    /// Reads, changes and saves the list. One at a time: an import in the
+    /// background adds to it while photographs go to the bin.
+    pub fn update<T>(file: &Path, change: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        static WRITING: Mutex<()> = Mutex::new(());
+        let _one = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut imports = Self::load(file)?;
+        let result = change(&mut imports)?;
+        imports.save(file)?;
+        Ok(result)
     }
 
     /// Match the missing photographs under `old` by their relative path in
@@ -176,21 +204,21 @@ impl Imports {
 
     /// Called after a move to the bin or its inverse. Keep the root for Undo.
     pub fn trashed(removed: &[PathBuf], restored: &[PathBuf], last_removed: &mut BTreeSet<PathBuf>) -> Result<()> {
-        let file = Self::path();
-        let mut library = Self::load(&file)?;
-        for path in removed {
-            library.photos.remove(path);
-            if library.last.remove(path) {
-                last_removed.insert(path.clone());
+        Self::update(&Self::path(), |library| {
+            for path in removed {
+                library.photos.remove(path);
+                if library.last.remove(path) {
+                    last_removed.insert(path.clone());
+                }
             }
-        }
-        for path in restored {
-            library.photos.insert(path.clone());
-            if last_removed.remove(path) {
-                library.last.insert(path.clone());
+            for path in restored {
+                library.photos.insert(path.clone());
+                if last_removed.remove(path) {
+                    library.last.insert(path.clone());
+                }
             }
-        }
-        library.save(&file)
+            Ok(())
+        })
     }
 
     pub fn missing(lib: &negs_library::Library) -> Vec<PathBuf> {

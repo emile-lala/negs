@@ -57,6 +57,9 @@ pub struct Shelf {
     /// Originals are being moved, renamed or removed: a rating or an edit
     /// saved now could land beside a file that has just left.
     pub moving_files: bool,
+    /// Photographs are being copied in. The library can be used meanwhile,
+    /// except for what rewrites the list of imports.
+    pub importing: bool,
     /// While a context menu's command runs: the photographs it was opened
     /// on (`Model::acting_on`), which every command's targets become.
     acting_on: Option<Vec<Item>>,
@@ -86,6 +89,7 @@ impl Default for Shelf {
             enabled: !cfg!(test),
             in_grid: false,
             moving_files: false,
+            importing: false,
             acting_on: None,
         }
     }
@@ -413,6 +417,16 @@ impl Model {
         let Some(library) = self.shelf.library.as_mut() else { return };
         library.set_collection(paths);
         self.select_in_scope();
+    }
+
+    /// Photographs an import in the background has just copied. They join the
+    /// list without moving the selection or closing what is open. `last` is
+    /// the last import with them, `was` without.
+    pub fn photos_arrived(&mut self, photos: &BTreeSet<PathBuf>, last: &Arc<BTreeSet<PathBuf>>, was: &Arc<BTreeSet<PathBuf>>) {
+        let Some(library) = self.shelf.library.as_mut() else { return };
+        let watching = library.collection().is_some_and(|c| Arc::ptr_eq(c, was) || Arc::ptr_eq(c, last));
+        library.add_imports(photos, watching.then(|| last.clone()));
+        self.folder_changed();
     }
 
     fn select_in_scope(&mut self) {
@@ -767,7 +781,7 @@ impl Model {
         self.mark(dirty::STRIP | dirty::CHROME);
     }
 
-    pub(super) fn show_note(&mut self, note: Note) {
+    pub fn show_note(&mut self, note: Note) {
         self.shelf.serial += 1;
         let serial = self.shelf.serial;
         let shown = map::note_duration(&note);

@@ -2845,6 +2845,62 @@ lifecycle_test! {
 }
 
 lifecycle_test! {
+    fn photographs_join_the_grid_while_it_is_used() {
+        use std::sync::Arc;
+        use negs_library::{Flag, Item, Library};
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let dir = crate::session::settings_dir().join("arriving");
+        std::fs::create_dir_all(&dir).unwrap();
+        let [a, b, c, d] = ["a.png", "b.png", "c.png", "d.png"].map(|n| dir.join(n));
+        for path in [&a, &b, &c, &d] {
+            std::fs::copy(&h.photo, path).unwrap();
+        }
+        let m = h.model();
+        m.shelf.enabled = true;
+        let library = Library::from_photos([a.clone(), b.clone()].into(), m.library_config().unwrap()).unwrap();
+        let was = Arc::new([b.clone()].into());
+        let last = Arc::new([c.clone()].into());
+        h.edit(|m| {
+            m.open_imports(library);
+            m.shelf.selection.select(&Item::photo(&b));
+            m.photos_arrived(&[c.clone()].into(), &last, &was);
+            // Rated before the listing is back.
+            m.library_key(super::library_map::LibraryKey::Rate(3));
+        });
+        h.run_until("the first", |m| m.shown_items().len() == 3);
+        assert_eq!(h.model().rating_targets(), [Item::photo(&b)]);
+        assert_eq!(h.model().shelf.library.as_ref().unwrap().summary(&Item::photo(&b)).rating, 3);
+
+        // Watching the import: it grows. An older one that is shown doesn't change.
+        let both = Arc::new([c.clone(), d.clone()].into());
+        h.edit(|m| {
+            m.browse_collection(last.clone());
+            assert_eq!(m.rating_targets(), [Item::photo(&c)]);
+            m.photos_arrived(&[d.clone()].into(), &both, &last);
+            m.library_key(super::library_map::LibraryKey::Pick);
+        });
+        h.run_until("the second", |m| m.shown_items().len() == 2);
+        assert_eq!(h.model().rating_targets(), [Item::photo(&c)]);
+        assert_eq!(h.model().shelf.library.as_ref().unwrap().summary(&Item::photo(&c)).flag, Some(Flag::Pick));
+        h.edit(|m| {
+            m.browse_collection(was.clone());
+            m.photos_arrived(&Default::default(), &both, &last);
+        });
+        h.idle();
+        assert_eq!(h.model().shown_items(), [Item::photo(&b)]);
+
+        // An open photograph stays open.
+        h.edit(|m| m.resume_editor(Item::photo(&a), None));
+        h.idle();
+        std::fs::copy(&h.photo, dir.join("e.png")).unwrap();
+        h.edit(|m| m.photos_arrived(&[dir.join("e.png")].into(), &both, &last));
+        h.run_until("the last", |m| m.shelf.library.as_ref().unwrap().files().len() == 5);
+        assert_eq!(h.model().source.as_ref(), Some(&a));
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
+lifecycle_test! {
     fn the_grid_sorts_and_searches_by_what_the_files_say() {
         use negs_library::{Filter, Item, Library, Sort, SortBy};
         let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
