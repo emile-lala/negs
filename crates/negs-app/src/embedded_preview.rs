@@ -8,7 +8,8 @@
 //! TIFF-based RAWs (CR2, NEF, ARW, DNG, ORF, RW2, PEF and the like): the
 //! JPEGs named by `JPEGInterchangeFormat`, by a single strip with JPEG
 //! compression, or by RW2's `JpgFromRaw`, in IFD0, the IFDs chained after
-//! it and their SubIFDs. Fuji RAF: the JPEG its header points at. Canon
+//! it and their SubIFDs. Olympus and OM SYSTEM ORF keep their big preview
+//! in the maker note's camera settings instead. Fuji RAF: the JPEG its header points at. Canon
 //! CR3 (ISO BMFF): `THMB`, `PRVW`, the preview `trak` in `mdat`, and EXIF
 //! orientation from `CMT1`. Anything else (a lossless-JPEG raw strip, a
 //! tiled preview, a PQ HEIF preview) finds nothing, and the caller decodes
@@ -73,6 +74,13 @@ impl Previews {
         let largest = self.largest()?;
         let shaped = |j: &&Jpeg| ((j.ratio() - largest.ratio()) / largest.ratio()).abs() <= SHAPE_TOLERANCE;
         self.jpegs.iter().filter(shaped).filter(|j| j.long_side() >= pixels).min_by_key(|j| (j.long_side(), j.length)).copied().or(Some(largest))
+    }
+
+    /// The camera's own small thumbnail (160 × 120, as a rule): the largest
+    /// up to `pixels` on its long side and `bytes` long. It may be of
+    /// another shape than the photograph, with black bands round it.
+    pub fn small(&self, pixels: u32, bytes: u64) -> Option<Jpeg> {
+        self.jpegs.iter().filter(|j| j.long_side() <= pixels && j.length <= bytes).max_by_key(|j| j.long_side()).copied()
     }
 
     /// Width ÷ height as shown upright: the largest preview's, turned by
@@ -165,14 +173,14 @@ fn read_exact_at(file: &mut File, buf: &mut [u8], offset: u64) -> Option<()> {
     file.read_exact(buf).ok()
 }
 
-struct FileReader {
+pub(crate) struct FileReader {
     file: File,
     size: u64,
     blocks: Vec<(u64, Vec<u8>)>,
 }
 
 impl FileReader {
-    fn open(path: &Path) -> Option<Self> {
+    pub(crate) fn open(path: &Path) -> Option<Self> {
         let file = File::open(path).ok()?;
         let size = file.metadata().ok()?.len();
         Some(Self { file, size, blocks: Vec::with_capacity(8) })
@@ -296,10 +304,10 @@ fn tiff_orientation(at: &mut impl At, head: &[u8]) -> Option<u16> {
 }
 
 /// Sub-slice view over `At` for embedded TIFF blocks (e.g. CR3 `CMT1`).
-struct SliceAt<'a, A: At> {
-    inner: &'a mut A,
-    base: u64,
-    len: u64,
+pub(crate) struct SliceAt<'a, A: At> {
+    pub(crate) inner: &'a mut A,
+    pub(crate) base: u64,
+    pub(crate) len: u64,
 }
 
 impl<A: At> At for SliceAt<'_, A> {
@@ -314,54 +322,60 @@ impl<A: At> At for SliceAt<'_, A> {
     }
 }
 
+/// The `uuid` box in a CR3's `moov` that holds its EXIF (`CMT1`…) and `THMB`.
+pub(crate) const CANON_UUID: [u8; 16] = [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48];
+
+/// Sanity cap on the boxes looked through at one level.
+const MAX_BOXES: usize = 64;
+
+fn be32(b: &[u8]) -> u32 {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+fn be64(b: &[u8]) -> u64 {
+    u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+/// An ISO BMFF box at `pos`: its type, and where its payload starts and ends.
+pub(crate) fn box_header(at: &mut impl At, pos: u64, limit: u64) -> Option<([u8; 4], u64, u64)> {
+    if pos.checked_add(8)? > limit {
+        return None;
+    }
+    let h = at.read(pos, 8)?;
+    let size32 = u64::from(be32(&h[0..4]));
+    let typ = [h[4], h[5], h[6], h[7]];
+    let (payload, end) = match size32 {
+        0 => (pos + 8, limit),
+        1 => {
+            let ext = at.read(pos + 8, 8)?;
+            let size64 = be64(&ext);
+            if size64 < 16 {
+                return None;
+            }
+            (pos + 16, pos.checked_add(size64)?)
+        }
+        s if s >= 8 => (pos + 8, pos.checked_add(s)?),
+        _ => return None,
+    };
+    (payload <= end && end <= limit).then_some((typ, payload, end))
+}
+
+/// The first `target` box from `cur`: where its payload starts and ends.
+pub(crate) fn find_child(at: &mut impl At, mut cur: u64, end: u64, target: &[u8; 4]) -> Option<(u64, u64)> {
+    for _ in 0..MAX_BOXES {
+        let (typ, p, e) = box_header(at, cur, end)?;
+        if &typ == target {
+            return Some((p, e));
+        }
+        cur = e;
+    }
+    None
+}
+
 /// Canon CR3 (ISO BMFF): walks top-level boxes (`moov`, preview `uuid`),
 /// skipping `mdat`, to find `THMB`, `PRVW`, any JPEG `trak` sample, and
 /// EXIF orientation from `CMT1`.
 fn cr3(at: &mut impl At) -> Option<Previews> {
-    const CANON_UUID: [u8; 16] = [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48];
     const CANON_PREVIEW_UUID: [u8; 16] = [0xea, 0xf4, 0x2b, 0x5e, 0x1c, 0x98, 0x4b, 0x88, 0xb9, 0xfb, 0xb7, 0xdc, 0x40, 0x6e, 0x4d, 0x16];
-    const MAX_BOXES: usize = 64;
-
-    fn be32(b: &[u8]) -> u32 {
-        u32::from_be_bytes([b[0], b[1], b[2], b[3]])
-    }
-    fn be64(b: &[u8]) -> u64 {
-        u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-    }
-
-    fn box_header(at: &mut impl At, pos: u64, limit: u64) -> Option<([u8; 4], u64, u64)> {
-        if pos.checked_add(8)? > limit {
-            return None;
-        }
-        let h = at.read(pos, 8)?;
-        let size32 = u64::from(be32(&h[0..4]));
-        let typ = [h[4], h[5], h[6], h[7]];
-        let (payload, end) = match size32 {
-            0 => (pos + 8, limit),
-            1 => {
-                let ext = at.read(pos + 8, 8)?;
-                let size64 = be64(&ext);
-                if size64 < 16 {
-                    return None;
-                }
-                (pos + 16, pos.checked_add(size64)?)
-            }
-            s if s >= 8 => (pos + 8, pos.checked_add(s)?),
-            _ => return None,
-        };
-        (payload <= end && end <= limit).then_some((typ, payload, end))
-    }
-
-    fn find_child(at: &mut impl At, mut cur: u64, end: u64, target: &[u8; 4]) -> Option<(u64, u64)> {
-        for _ in 0..MAX_BOXES {
-            let (typ, p, e) = box_header(at, cur, end)?;
-            if &typ == target {
-                return Some((p, e));
-            }
-            cur = e;
-        }
-        None
-    }
 
     fn trak_sample0(at: &mut impl At, pos: u64, end: u64) -> Option<(u64, u64)> {
         let (p, e) = find_child(at, pos, end, b"mdia")?;
@@ -498,6 +512,15 @@ fn raf(at: &mut impl At) -> Option<Previews> {
 
 /// Reads EXIF orientation (1..=8) from a JPEG's APP1 (`Exif\0\0`) segment.
 fn jpeg_exif_orientation(at: &mut impl At, offset: u64, length: u64) -> Option<u16> {
+    jpeg_exif(at, offset, length, |tiff| {
+        let head = tiff.read(0, 8)?;
+        tiff_orientation(tiff, &head)
+    })
+}
+
+/// What `read` finds in the first EXIF block (a TIFF of its own) it finds
+/// something in, of the JPEG at `offset`.
+pub(crate) fn jpeg_exif<A: At, T>(at: &mut A, offset: u64, length: u64, mut read: impl FnMut(&mut SliceAt<'_, A>) -> Option<T>) -> Option<T> {
     let mut p = offset.checked_add(2)?;
     let end = offset.checked_add(length)?;
     for _ in 0..64 {
@@ -529,10 +552,8 @@ fn jpeg_exif_orientation(at: &mut impl At, offset: u64, length: u64) -> Option<u
             if at.read(payload_start, 6).as_deref() == Some(b"Exif\0\0") {
                 let tiff_base = payload_start + 6;
                 let mut slice = SliceAt { inner: at, base: tiff_base, len: seg_end - tiff_base };
-                if let Some(head) = slice.read(0, 8) {
-                    if let Some(orientation) = tiff_orientation(&mut slice, &head) {
-                        return Some(orientation);
-                    }
+                if let Some(found) = read(&mut slice) {
+                    return Some(found);
                 }
             }
         }
@@ -542,14 +563,14 @@ fn jpeg_exif_orientation(at: &mut impl At, offset: u64, length: u64) -> Option<u
 }
 
 #[derive(Clone, Copy)]
-struct Endian(bool);
+pub(crate) struct Endian(pub(crate) bool);
 
 impl Endian {
-    fn u16(self, b: &[u8]) -> u16 {
+    pub(crate) fn u16(self, b: &[u8]) -> u16 {
         let b = [b[0], b[1]];
         if self.0 { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) }
     }
-    fn u32(self, b: &[u8]) -> u32 {
+    pub(crate) fn u32(self, b: &[u8]) -> u32 {
         let b = [b[0], b[1], b[2], b[3]];
         if self.0 { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) }
     }
@@ -589,6 +610,7 @@ impl Walk {
         let (mut strip, mut strip_length, mut compression) = (None, None, None);
         let mut subs = vec![];
         let mut exif = None;
+        let mut note = None;
         for entry in table[..count * 12].chunks_exact(12) {
             let (tag, kind, n) = (e.u16(&entry[0..2]), e.u16(&entry[2..4]), e.u32(&entry[4..8]));
             let value = &entry[8..12];
@@ -624,6 +646,7 @@ impl Walk {
                     }
                 }
                 0x8769 if depth < 3 => exif = first(),
+                0x927c if kind == 7 && n > 16 => note = Some(u64::from(e.u32(value))),
                 _ => {}
             }
         }
@@ -638,8 +661,9 @@ impl Walk {
         for sub in subs {
             self.chain(at, sub, depth + 1);
         }
+        self.jpegs.extend(note.and_then(|note| olympus_preview(at, note, e)));
         if let Some(exif) = exif {
-            // Only its orientation, when IFD0 has none.
+            // Its orientation, when IFD0 has none, and an Olympus' maker note.
             if !self.visited.contains(&exif) && self.visited.len() < MAX_IFDS {
                 self.visited.push(exif);
                 let _ = self.ifd(at, exif, depth + 1, false);
@@ -647,6 +671,38 @@ impl Walk {
         }
         Some(u64::from(e.u32(&table[count * 12..])))
     }
+}
+
+/// Where the preview of an Olympus or OM SYSTEM photograph is, whose maker
+/// note is at `note`: `PreviewImageStart` and `PreviewImageLength` in its
+/// CameraSettings directory. Another maker's note gives `None`.
+fn olympus_preview(at: &mut impl At, note: u64, e: Endian) -> Option<(u64, u64)> {
+    let head = at.read(note, 16)?;
+    // The directory follows the name and, but in the oldest, a byte order.
+    // Offsets count from the note, in the oldest from the file.
+    let (ifd, base, e) = if head.starts_with(b"OLYMPUS\0") {
+        (note + 12, note, Endian(&head[8..10] == b"II"))
+    } else if head.starts_with(b"OM SYSTEM\0") {
+        (note + 16, note, Endian(&head[12..14] == b"II"))
+    } else if head.starts_with(b"OLYMP\0") {
+        (note + 8, 0, e)
+    } else {
+        return None;
+    };
+    // Named by its offset, or held as the entry's bytes, which are there too.
+    let settings = base.checked_add(value_of(at, e, ifd, 0x2020, &[4, 7, 13])?)?;
+    let start = value_of(at, e, settings, 0x0101, &[4])?;
+    let length = value_of(at, e, settings, 0x0102, &[4])?;
+    Some((base.checked_add(start)?, length))
+}
+
+/// The four bytes `tag` holds in the directory at `ifd`, if it's of one of
+/// `kinds`.
+fn value_of(at: &mut impl At, e: Endian, ifd: u64, tag: u16, kinds: &[u16]) -> Option<u64> {
+    let count = usize::from(e.u16(&at.read(ifd, 2)?)).min(MAX_ENTRIES);
+    let table = at.read(ifd.checked_add(2)?, count * 12)?;
+    let entry = table.chunks_exact(12).find(|entry| e.u16(&entry[0..2]) == tag)?;
+    kinds.contains(&e.u16(&entry[2..4])).then(|| u64::from(e.u32(&entry[8..12])))
 }
 
 /// A baseline or progressive JPEG at `offset`: its stored size from its
@@ -768,6 +824,60 @@ mod tests {
         assert_eq!(previews.largest().unwrap().width, 6000);
         // Turned a quarter: 4000 wide, 6000 high.
         assert!((previews.ratio().unwrap() - 4000.0 / 6000.0).abs() < 1e-9);
+    }
+
+    /// An ORF: IFD0 with an orientation and the EXIF, whose maker note, `head`
+    /// first, has the preview's place in its camera settings.
+    fn orf(head: &[u8], from_note: bool, settings_kind: u16) -> Vec<u8> {
+        fn ifd(entries: &[(u16, u16, u32, u32)]) -> Vec<u8> {
+            let mut out = (entries.len() as u16).to_le_bytes().to_vec();
+            for &(tag, kind, n, value) in entries {
+                out.extend(tag.to_le_bytes());
+                out.extend(kind.to_le_bytes());
+                out.extend(n.to_le_bytes());
+                out.extend(value.to_le_bytes());
+            }
+            out.extend(0u32.to_le_bytes());
+            out
+        }
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 8];
+        jpeg.extend(2400u16.to_be_bytes());
+        jpeg.extend(3200u16.to_be_bytes());
+        jpeg.resize(200, 0);
+        let exif = 8 + 2 + 2 * 12 + 4;
+        let note = exif + 2 + 12 + 4;
+        let settings = note + head.len() as u32 + 2 + 12 + 4;
+        let preview = settings + 2 + 2 * 12 + 4;
+        let base = if from_note { note } else { 0 };
+        let mut f = b"IIRO".to_vec();
+        f.extend(8u32.to_le_bytes());
+        f.extend(ifd(&[(0x0112, 3, 1, 8), (0x8769, 4, 1, exif)]));
+        f.extend(ifd(&[(0x927c, 7, preview - note, note)]));
+        f.extend(head);
+        f.extend(ifd(&[(0x2020, settings_kind, if settings_kind == 7 { 30 } else { 1 }, settings - base)]));
+        f.extend(ifd(&[(0x0101, 4, 1, preview - base), (0x0102, 4, 1, 200)]));
+        assert_eq!(f.len() as u32, preview, "layout");
+        f.extend(jpeg);
+        f
+    }
+
+    #[test]
+    fn finds_the_preview_in_an_olympus_maker_note() {
+        for (head, from_note) in [(&b"OLYMPUS\0II\x03\0"[..], true), (b"OM SYSTEM\0\0\0II\x04\0", true), (b"OLYMP\0\x01\0", false)] {
+            for kind in [13, 4, 7] {
+                let file = orf(head, from_note, kind);
+                let previews = find_in(&mut file.as_slice()).unwrap();
+                assert_eq!(previews.jpegs.iter().map(|j| (j.width, j.height)).collect::<Vec<_>>(), [(3200, 2400)], "{head:?}, {kind}");
+                assert_eq!(previews.orientation, Some(8));
+                // Cut anywhere, it finds nothing and doesn't fail.
+                for end in 0..file.len() - 200 {
+                    assert!(find_in(&mut &file[..end]).is_none_or(|p| p.jpegs.is_empty()));
+                }
+            }
+        }
+        // Another maker's note is left alone.
+        let file = orf(b"Panasonic\0\0\0", true, 13);
+        assert!(find_in(&mut file.as_slice()).unwrap().jpegs.is_empty());
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_channel::{Receiver, Sender};
-use block::ConcreteBlock;
+use block2::RcBlock;
 use negs_app::imports::Signature;
 use negs_app::transfer;
 use objc::declare::ClassDecl;
@@ -191,13 +191,12 @@ impl Catalog {
     pub fn thumbnail(&self, photo: &Path, pixels: u32) -> Receiver<Vec<u8>> {
         let (sender, receiver) = async_channel::bounded(1);
         let Some(file) = self.files.get(photo).filter(|_| !self.is_gone()) else { return receiver };
-        let done = ConcreteBlock::new(move |data: Id, _error: Id| {
-            if let Some(bytes) = bytes(data) {
+        let done = RcBlock::new(move |data: *mut c_void, _error: *mut c_void| {
+            if let Some(bytes) = bytes(data.cast()) {
                 let _ = sender.try_send(bytes);
             }
             sender.close();
-        })
-        .copy();
+        });
         unsafe {
             let size: Id = msg_send![class!(NSNumber), numberWithUnsignedInt: pixels];
             let options: Id = msg_send![class!(NSDictionary), dictionaryWithObject: size forKey: ICImageSourceThumbnailMaxPixelSize];
@@ -225,10 +224,9 @@ impl transfer::Camera for Catalog {
             if given_up.load(Ordering::Relaxed) {
                 return;
             }
-            let done = ConcreteBlock::new(move |_name: Id, error: Id| {
-                let _ = sender.send(error_text(error));
-            })
-            .copy();
+            let done = RcBlock::new(move |_name: *mut c_void, error: *mut c_void| {
+                let _ = sender.send(error_text(error.cast()));
+            });
             unsafe {
                 let folder: Id = msg_send![class!(NSURL), fileURLWithPath: ns_string(&folder) isDirectory: YES];
                 let options: Id = msg_send![class!(NSMutableDictionary), dictionary];
@@ -490,4 +488,22 @@ fn delegate_class() -> &'static Class {
         }
     }
     class.register()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_block_is_called_with_what_macos_gives_it() {
+        let (sender, given) = mpsc::channel();
+        let each = RcBlock::new(move |key: *mut c_void, value: *mut c_void, _stop: *mut c_void| {
+            let _ = sender.send((rust_string(key.cast()), rust_string(value.cast())));
+        });
+        unsafe {
+            let pair: Id = msg_send![class!(NSDictionary), dictionaryWithObject: ns_string("GR") forKey: ns_string("camera")];
+            let _: () = msg_send![pair, enumerateKeysAndObjectsUsingBlock: &*each];
+        }
+        assert_eq!(given.try_recv(), Ok((Some("camera".into()), Some("GR".into()))));
+    }
 }
