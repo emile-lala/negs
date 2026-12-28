@@ -1165,6 +1165,9 @@ pub fn filter_bar(app: &NegsApp, window: &Window, cx: &mut Context<NegsApp>) -> 
     }
     // What a move or the folder panel has to say takes the count's place.
     let note = app.model.transfer_line().or_else(|| app.folders.note.as_ref().map(|n| n.0.clone()));
+    // Folded away, the column can't say how far an import is.
+    let importing = app.library_view.importing().filter(|_| side(app).is_none());
+    let note = note.or_else(|| importing.map(|(done, total)| format!("Importing {done} of {total}")));
     let compact = available < COUNT_WIDTH + 4. * GUTTER;
     let short = if compact && selected > 0 && !reading { format!("{shown} · {selected} selected") } else { count.clone() };
     let (count, short) = note.map_or((count, short), |note| (note.clone(), note));
@@ -1272,7 +1275,10 @@ fn star(t: &GpuiTheme, i: u8, color: gpui::Hsla, active: bool) -> AnyElement {
     icon(mark, color).size_full().into_any_element()
 }
 
-/// An import under way, over the sidebar's buttons.
+/// The height of `import_progress`: its line, its words, the rule, the gap.
+const IMPORT_PROGRESS: f32 = 1. + ROW_HEIGHT + 3. + ROW_GAP;
+
+/// An import under way, at the column's foot.
 fn import_progress(done: usize, total: usize, t: &GpuiTheme, cx: &mut Context<NegsApp>) -> AnyElement {
     let share = done as f32 / total.max(1) as f32;
     div()
@@ -1283,6 +1289,9 @@ fn import_progress(done: usize, total: usize, t: &GpuiTheme, cx: &mut Context<Ne
         .pb(px(ROW_GAP))
         .border_t_1()
         .border_color(t.line)
+        .font(t.ui_font(FontWeight::NORMAL))
+        .text_size(px(scale::ROW_LABEL))
+        .text_color(t.label)
         .child(
             div()
                 .flex()
@@ -1344,7 +1353,12 @@ pub fn column(app: &mut NegsApp, width: f64, height: f64, window: &mut Window, c
     let height = (height - TABS as f64).max(0.);
     let list = match shown {
         Side::Library => library_side(app, width as f32, window, cx).into_any_element(),
-        Side::Folders => crate::folders::render(app, width, height, window, cx),
+        Side::Folders => {
+            let importing = app.library_view.importing();
+            let foot = if importing.is_some() { IMPORT_PROGRESS as f64 } else { 0. };
+            let folders = crate::folders::render(app, width, (height - foot).max(0.), window, cx);
+            div().child(folders).children(importing.map(|(done, total)| import_progress(done, total, &app.theme, cx))).into_any_element()
+        }
     };
     div()
         .id("library-sidebar")

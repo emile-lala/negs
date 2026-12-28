@@ -39,7 +39,7 @@ a folder or a camera. The photographs appear in **Last Import** a few at a
 time, about every two seconds, and can be looked at, rated and edited at once.
 If you have opened a photograph when the first ones arrive, it stays open.
 
-- The foot of the sidebar shows how many files are done, with **Cancel**. In
+- The foot of the left column shows how many files are done, with **Cancel**. In
   the editor the status line does.
 - Another import, and renaming, moving or removing photographs, wait until
   the copy is done.
