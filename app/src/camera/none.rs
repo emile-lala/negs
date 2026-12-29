@@ -33,7 +33,7 @@ impl Catalog {
         match self.0 {}
     }
 
-    pub fn day(&self, _: &Path) -> String {
+    pub fn taken(&self, _: &Path) -> Option<negs_library::Taken> {
         match self.0 {}
     }
 

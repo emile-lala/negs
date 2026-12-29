@@ -38,7 +38,7 @@ pub struct ImportCard {
     pub apply: Apply,
     pub rename: bool,
     fields: Vec<InlineTextState>,
-    dates: HashMap<usize, String>,
+    dates: HashMap<usize, Option<negs_library::Taken>>,
     sequence: HashMap<PathBuf, (usize, PathBuf)>,
     scanning: bool,
     message: Option<String>,
@@ -405,7 +405,7 @@ fn request_preview(app: &mut NegsApp, i: usize, cx: &mut Context<NegsApp>) {
     card.pending += 1;
     card.previews.insert(i, None);
     let display = app.canvas.display_profile.transform.clone();
-    let asked = card.camera.as_ref().map(|c| (c.thumbnail(&path, PREVIEW_PIXELS), c.day(&original)));
+    let asked = card.camera.as_ref().map(|c| (c.thumbnail(&path, PREVIEW_PIXELS), c.taken(&original)));
     let task = cx.background_executor().spawn(async move {
         if let Some((jpeg, date)) = asked {
             let picture = jpeg.recv().await.ok().and_then(|jpeg| negs_app::thumbnail::read_jpeg(&jpeg, PREVIEW_PIXELS));
@@ -418,9 +418,9 @@ fn request_preview(app: &mut NegsApp, i: usize, cx: &mut Context<NegsApp>) {
         }
         // Importing one that's only in the cloud mustn't download it yet.
         if negs_app::platform::is_cloud_placeholder(&path) {
-            return (None, String::new());
+            return (None, None);
         }
-        let date = transfer::info(&original).0;
+        let date = transfer::taken(&original);
         let thumb = negs_app::thumbnail::read(&path, PREVIEW_PIXELS).and_then(|(bgra, w, h)| crate::thumbs::make_thumb(bgra, w, h, false, display.as_deref()));
         (thumb, date)
     });

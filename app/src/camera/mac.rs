@@ -12,7 +12,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_channel::{Receiver, Sender};
 use block2::RcBlock;
 use negs_app::imports::Signature;
-use negs_app::transfer;
+use negs_app::{photo_date, transfer};
+use negs_library::Taken;
 use objc::declare::ClassDecl;
 use objc::runtime::{BOOL, Class, NO, Object, Sel, YES};
 use objc::{class, msg_send, sel, sel_impl};
@@ -97,7 +98,6 @@ struct File {
     object: Kept,
     signature: Signature,
     modified: SystemTime,
-    day: String,
 }
 
 /// The photographs on an open camera, by `camera/folder/name`. Dropped, it
@@ -180,10 +180,10 @@ impl Catalog {
         self.gone.load(Ordering::Relaxed)
     }
 
-    /// The day the camera wrote it, here. The import reads EXIF once it has
+    /// When the camera wrote it, by a clock here. The import reads EXIF once it has
     /// the file; this is for the name shown before that.
-    pub fn day(&self, photo: &Path) -> String {
-        self.files.get(photo).map(|f| f.day.clone()).unwrap_or_default()
+    pub fn taken(&self, photo: &Path) -> Option<Taken> {
+        self.files.get(photo).map(|f| photo_date::local_ms(f.modified))
     }
 
     /// A JPEG about `pixels` across. On the main thread. Nothing comes when
@@ -327,7 +327,6 @@ fn read_files(device: Id, camera: &str) -> BTreeMap<PathBuf, File> {
     unsafe {
         let media: Id = msg_send![device, mediaFiles];
         let count: usize = if media.is_null() { 0 } else { msg_send![media, count] };
-        let zone: Id = msg_send![class!(NSTimeZone), localTimeZone];
         for i in 0..count {
             let object: Id = msg_send![media, objectAtIndex: i];
             let name = part(rust_string(msg_send![object, name]));
@@ -340,7 +339,6 @@ fn read_files(device: Id, camera: &str) -> BTreeMap<PathBuf, File> {
                 continue;
             }
             let seconds: f64 = msg_send![date, timeIntervalSince1970];
-            let offset: isize = msg_send![zone, secondsFromGMTForDate: date];
             let modified = SystemTime::UNIX_EPOCH + Duration::from_millis((seconds.max(0.) * 1000.).round() as u64);
             let mut folders = Vec::new();
             let mut folder: Id = msg_send![object, parentFolder];
@@ -359,8 +357,7 @@ fn read_files(device: Id, camera: &str) -> BTreeMap<PathBuf, File> {
                 place = path.join(format!("{n}")).join(&name);
             }
             let Some(signature) = Signature::new(&place, size as u64, modified) else { continue };
-            let day = transfer::day_of(seconds as i64 + offset as i64);
-            files.insert(place, File { object: Kept::new(object), signature, modified, day });
+            files.insert(place, File { object: Kept::new(object), signature, modified });
         }
     }
     files

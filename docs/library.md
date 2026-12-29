@@ -36,7 +36,9 @@ that isn't a drive has [its own list](#import-from-a-camera).
 - With sidecars enabled, **Apply During Import** sets a rating, flag or
   preset on the new photographs. **Last Import** shows that batch.
 
-**File Naming** in Copy accepts `{name}`, `{date}`, `{seq}` and `{text}`.
+**File Naming** in Copy accepts `{name}`, `{date}`, `{seq}` and `{text}`, and
+the parts of the date and time: `{YYYY}`, `{MM}`, `{DD}`, `{hh}`, `{mm}` and
+`{ss}`. `{MM}` is the month and `{mm}` the minutes. The **i** lists them all.
 For example, `{text}-{seq}` with *Day*, a start of 7 and three digits gives
 `Day-007.DNG`. The extension is appended automatically. Click **Extension**
 to change its case. Characters and names that Windows refuses, such as `:`
